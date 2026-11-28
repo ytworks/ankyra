@@ -17,6 +17,7 @@ from collections.abc import Callable, Sequence
 from typing import IO, Any
 
 from ankyra import PROGRAM_NAME, __version__
+from ankyra.al.arguments import add_al_arguments
 from ankyra.config import dumps_json, get_schema
 from ankyra.errors import AnkyraError, ErrorCode, ExitCode, UsageError, emit_error
 from ankyra.logging_setup import configure_logging, get_logger
@@ -396,6 +397,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dock.set_defaults(handler=_handle_dock)
 
+    al = subcommands.add_parser(
+        "al",
+        parents=[common],
+        allow_abbrev=False,
+        help="能動学習",
+        description=(
+            "ドッキング計算と予測モデルを交互に回し、計算する化合物を順次選ぶ。"
+            "引数名は既存実装の activeLearning() のものをそのまま使う"
+        ),
+    )
+    add_al_arguments(al)
+    al.add_argument(
+        "--template-sdf",
+        "--template_sdf",
+        dest="template_sdf",
+        default=None,
+        metavar="FILE",
+        help="テンプレートドッキングの参照化合物（Uni-Dock2 のみ）",
+    )
+    al.add_argument(
+        "--dry-run",
+        "--dry_run",
+        dest="dry_run",
+        action="store_true",
+        default=None,
+        help="実行せず、解決後の設定と対象件数を出す",
+    )
+    al.set_defaults(handler=_handle_al)
+
     return parser
 
 
@@ -466,6 +496,23 @@ def _batch_size(value: str | None) -> int | None:
             "auto か正の整数を指定すること",
         )
     return parsed
+
+
+def _handle_al(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
+    from ankyra.al.arguments import resolve_al_values
+    from ankyra.al.commands import run_al
+
+    values = resolve_al_values(args)
+    result = run_al(
+        **values,
+        seed=args.seed,
+        template_sdf=args.template_sdf,
+        log_format=getattr(args, "log_format", None) or "text",
+        quiet=bool(getattr(args, "json_output", False)),
+        dry_run=bool(args.dry_run),
+    )
+    _write_result(result, args, stdout)
+    return result.exit_code
 
 
 def _handle_dock(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
@@ -563,6 +610,14 @@ def _write_result(result: Any, args: argparse.Namespace, stdout: IO[str]) -> Non
     if "receptor" in payload:
         receptor = payload["receptor"]
         stdout.write(f"{receptor['format']}: {receptor['path']}（{receptor['tool']}）\n")
+    if "n_cycles" in payload:
+        stdout.write(f"サイクル数: {payload['n_cycles']}\n")
+        for cycle in payload.get("cycles", []):
+            stdout.write(
+                f"  サイクル{cycle['cycle']}: 計算 {cycle['n_docked_now']} 件 "
+                f"学習 {cycle['n_trained_on']} 件 "
+                f"相関 {cycle['train']['coeficient']}\n"
+            )
     for key in ("n_docked", "n_resumed"):
         if key in payload:
             stdout.write(f"{key}: {payload[key]}\n")

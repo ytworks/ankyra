@@ -25,7 +25,9 @@ held-out の ROC-AUC が 0.5121 まで落ちた事例が記録されている）
 
 from __future__ import annotations
 
+import contextlib
 import pickle
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Final, Protocol, runtime_checkable
 
@@ -132,19 +134,25 @@ class OptunaLGBMFoldTrainer:
             sampler=optuna.samplers.TPESampler(seed=self.seed),
         )
 
-        booster = tuner_lgb.train(
-            build_params(self.seed),
-            lgb.Dataset(x_fit, label=y_fit),
-            valid_sets=[lgb.Dataset(x_valid, label=y_valid)],
-            callbacks=[
-                lgb.early_stopping(stopping_rounds=EARLY_STOPPING_ROUNDS, verbose=True),
-                lgb.log_evaluation(LOG_EVALUATION_PERIOD),
-            ],
-            study=study,
-            optuna_seed=self.seed,
-            time_budget=self.time_budget_s,
-            show_progress_bar=False,
-        )
+        # **callbacks の出力先を標準エラー出力に向ける。**
+        # 3.3.6 は early_stopping(verbose=True) と log_evaluation(100) を要求しており、
+        # これらは print で標準出力に書く。`--json` のときは標準出力が1個の JSON
+        # だけでなければならない（PLAN.md 6.2）ので、そのままでは出力が壊れる。
+        # callbacks の指定は変えず、出力先だけを移す（数値は変わらない）。
+        with contextlib.redirect_stdout(sys.stderr):
+            booster = tuner_lgb.train(
+                build_params(self.seed),
+                lgb.Dataset(x_fit, label=y_fit),
+                valid_sets=[lgb.Dataset(x_valid, label=y_valid)],
+                callbacks=[
+                    lgb.early_stopping(stopping_rounds=EARLY_STOPPING_ROUNDS, verbose=True),
+                    lgb.log_evaluation(LOG_EVALUATION_PERIOD),
+                ],
+                study=study,
+                optuna_seed=self.seed,
+                time_budget=self.time_budget_s,
+                show_progress_bar=False,
+            )
 
         # Tuner の戻り値は型情報を持たないので、ここで protocol に合わせて受け直す
         model: FoldModel = booster
@@ -171,6 +179,8 @@ class EnsembleSurrogate:
     trainer: FoldTrainer
     n_folds: int = N_FOLDS
     models: list[FoldModel] = field(default_factory=list)
+    #: 学習に失敗した fold の理由。出力に残して利用者に知らせる。
+    failures: list[str] = field(default_factory=list)
 
     def fit(self, x: Any, y: Any) -> bool:
         """``KFold(n_splits=3)`` で3モデルを学習する。
@@ -190,6 +200,7 @@ class EnsembleSurrogate:
         from sklearn.model_selection import KFold
 
         self.models = []
+        self.failures = []
         n_rows = len(y)
         if n_rows < self.n_folds:
             log.warning(
@@ -199,13 +210,48 @@ class EnsembleSurrogate:
                 self.n_folds,
                 extra={"n_rows": n_rows, "n_folds": self.n_folds},
             )
+            self.failures.append(f"学習データが {n_rows} 件しかない（{self.n_folds} 分割できない）")
             return False
 
         folds = KFold(n_splits=self.n_folds)  # shuffle は指定しない
-        for fit_index, valid_index in folds.split(x):
-            self.models.append(
-                self.trainer.train_fold(x[fit_index], y[fit_index], x[valid_index], y[valid_index])
+        trained: list[FoldModel] = []
+        for fold_number, (fit_index, valid_index) in enumerate(folds.split(x)):
+            try:
+                trained.append(
+                    self.trainer.train_fold(
+                        x[fit_index], y[fit_index], x[valid_index], y[valid_index]
+                    )
+                )
+            except Exception as exc:
+                # **1 fold の失敗で能動学習全体を落としてはいけない。**
+                # 計算済み化合物が少ないサイクルでは、LightGBM が
+                # `Check failed: (num_data) > (0)` で失敗することが実際にある
+                # （既定の min_data_in_leaf に対して行数が足りない）。
+                # 社内の既存実装も「Tuner が諦めても計算全体を持っていかせない」
+                # 方針を採っている（docs/model.md §4.2）。
+                self.failures.append(f"fold {fold_number}: {type(exc).__name__}: {exc}")
+                log.warning(
+                    "fold %d の学習が失敗した: %s: %s",
+                    fold_number,
+                    type(exc).__name__,
+                    exc,
+                    extra={"fold": fold_number, "error": str(exc)},
+                )
+
+        if len(trained) < self.n_folds:
+            # **一部だけ成功した状態では使わない。** モデル数が変わると
+            # Confidence（標準偏差）の意味が変わってしまうので、
+            # 3つ揃わなければ「学習しなかった」として扱う。
+            log.warning(
+                "%d / %d fold しか学習できなかったので、このサイクルは学習しない。"
+                "予測値は前のサイクルのまま残る",
+                len(trained),
+                self.n_folds,
+                extra={"n_trained": len(trained), "n_folds": self.n_folds},
             )
+            self.models = []
+            return False
+        self.models = trained
         log.info(
             "%d モデルを学習した（%s）",
             len(self.models),

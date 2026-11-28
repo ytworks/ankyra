@@ -1,0 +1,288 @@
+"""``ankyra al`` の処理。CLI は引数の定義だけを持ち、中身はここに置く。
+
+ドッキングと予測モデルを組み立てて :func:`ankyra.al.loop.run_active_learning` に渡す。
+**3章の不変条件に関わる判断はここに書かない**（すべて `al/` の各モジュールにある）。
+
+``--n-repeat`` と Vina の ``--exhaustiveness`` の対応:
+
+既存実装では ``exhaustiveness`` と ``--cpu`` と ``num_modes`` が1つの引数
+（``n_repeat``）に連動していた。新実装では独立させたうえで、
+**能動学習から呼ぶときは ``--n-repeat`` を ``--exhaustiveness`` に対応させる**
+（従来と同じ値になるように）。``--cpu`` と ``num_modes`` は連動させない。
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+from ankyra.al.compound import Compound
+from ankyra.al.library import (
+    Featurizer,
+    is_skip,
+    load_initial_library,
+    load_main_library,
+    load_restart_library,
+)
+from ankyra.al.loop import ALState, Deps, run_active_learning
+from ankyra.al.model import DEFAULT_TIME_BUDGET_S, EnsembleSurrogate, OptunaLGBMFoldTrainer
+from ankyra.al.rng import rand_array
+from ankyra.al.rng import seed as seed_global
+from ankyra.al.sampling import ErrorFilter
+from ankyra.config import EngineName, normalize_engine
+from ankyra.errors import ErrorCode, ExitCode, UsageError
+from ankyra.io.box import resolve_box
+from ankyra.logging_setup import configure_logging, get_logger
+from ankyra.prep.commands import CommandResult
+from ankyra.report import LOG_FILENAME, output_path, stats_to_dict
+
+log = get_logger("al")
+
+
+def build_error_filter(*, embed_seed: int | None) -> ErrorFilter:
+    """エラー化合物の除去（PLAN.md 3.3.4）を選択に差し込む形にする。"""
+    from ankyra.prep.ligand import remove_error_compounds
+
+    def filter_compounds(library: list[Compound]) -> list[Compound]:
+        if not library:
+            return library
+        result = remove_error_compounds(
+            [(item["ID"], item["SMILES"]) for item in library], embed_seed=embed_seed
+        )
+        kept = {ligand.id for ligand in result.prepared}
+        return [item for item in library if item["ID"] in kept]
+
+    return filter_compounds
+
+
+def build_dock_function(
+    *,
+    engine: EngineName,
+    pdb: str,
+    center: list[float] | None,
+    size: list[float] | None,
+    boxfile: str | None,
+    n_repeat: int,
+    resultpath: str,
+    idcol: str,
+    seed: int | None,
+    is_dump: bool,
+    template_sdf: str | None = None,
+) -> Any:
+    """ドッキングを行う関数を作る。
+
+    ``--n-repeat`` を ``--exhaustiveness`` に対応させる（モジュールの docstring 参照）。
+    """
+    import tempfile
+
+    from ankyra.engines.base import DockRequest
+    from ankyra.engines.commands import RECEPTOR_FORMAT, _build_engine, _write_ligand_inputs
+    from ankyra.prep.cache import PrepCache
+    from ankyra.prep.ligand import remove_error_compounds
+    from ankyra.prep.receptor import prepare_receptor
+
+    box = resolve_box(center=center, size=size, boxfile=boxfile)
+    receptor = prepare_receptor(pdb, fmt=RECEPTOR_FORMAT[engine], cache=PrepCache(kind="receptor"))
+
+    def dock(compounds: Any) -> dict[str, float]:
+        if not compounds:
+            return {}
+        prepared = remove_error_compounds(
+            [(item["ID"], item["SMILES"]) for item in compounds], embed_seed=seed
+        )
+        with tempfile.TemporaryDirectory(prefix="ankyra-al-") as work:
+            workdir = Path(work)
+            inputs = _write_ligand_inputs(engine, prepared.prepared, workdir)
+            impl = _build_engine(
+                engine,
+                exhaustiveness=n_repeat,
+                num_modes=None,
+                workers=None,
+                cpu_per_worker=None,
+                template_sdf=template_sdf,
+            )
+            outcomes = impl.dock(
+                DockRequest(
+                    compounds=inputs.compounds,
+                    receptor=receptor.path,
+                    center=box.center,
+                    size=box.size,
+                    workdir=workdir,
+                    dump_poses=is_dump,
+                    seed=seed,
+                )
+            )
+            if is_dump:
+                from ankyra.engines.commands import _keep_poses
+
+                outcomes = _keep_poses(outcomes, Path(resultpath) / "poses")
+        return {o.compound_id: o.docking_value for o in outcomes}
+
+    return dock
+
+
+def run_al(
+    *,
+    libpath: str,
+    pdb: str,
+    center: list[float] | None = None,
+    size: list[float] | None = None,
+    boxfile: str | None = None,
+    initial_libpath: str | None = None,
+    restart_path: str | None = "Skip",
+    n_repeat: int = 8,
+    sample_num: int = 100,
+    max_iter: int = 10,
+    max_score_cutoff: float = 0.0,
+    min_score_cutoff: float = -20.0,
+    debug: bool = False,
+    degrees: int = 2,
+    nbits: int = 2048,
+    resultpath: str = ".",
+    sf_name: str = "vina",
+    idcol: str = "ID",
+    is_dump: bool = False,
+    seed: int | None = None,
+    template_sdf: str | None = None,
+    log_format: str = "text",
+    quiet: bool = False,
+    dry_run: bool = False,
+) -> CommandResult:
+    """能動学習を回す。引数名は PLAN.md 3.2 の表のとおり。"""
+    engine: EngineName = normalize_engine(sf_name)
+    if min_score_cutoff >= max_score_cutoff:
+        raise UsageError(
+            ErrorCode.INVALID_ARGUMENT,
+            f"--min-score-cutoff ({min_score_cutoff}) が "
+            f"--max-score-cutoff ({max_score_cutoff}) 以上である",
+            "下限より上限を大きくすること。学習に使うスコアの範囲が空になる",
+        )
+
+    outdir = Path(resultpath)
+    outdir.mkdir(parents=True, exist_ok=True)
+    # 3.3.8 の出力一覧にある activelearning.log をここで立てる
+    configure_logging(
+        log_format="json" if log_format == "json" else "text",
+        level=logging.DEBUG if debug else logging.INFO,
+        quiet=quiet,
+        logfile=output_path(resultpath, LOG_FILENAME),
+    )
+
+    # 乱数のシードは、化合物リストを読む前に適用する
+    seed_global(seed)
+    featurizer = Featurizer(radius=degrees, nbits=nbits)
+
+    # 3.3.1 の初期値。主リストだけが乱数を使う
+    main = load_main_library(libpath, idcol=idcol, featurizer=featurizer, rand=rand_array)
+    initial = (
+        load_initial_library(initial_libpath, idcol=idcol, featurizer=featurizer)
+        if initial_libpath
+        else []
+    )
+    restart = (
+        []
+        if is_skip(restart_path)
+        else load_restart_library(str(restart_path), idcol=idcol, featurizer=featurizer)
+    )
+
+    undocked: list[Compound] = [*initial, *main]
+    state = ALState(
+        docked=list(restart),
+        undocked=undocked,
+        n_initial_library=len(initial),
+    )
+
+    if dry_run:
+        return CommandResult(
+            payload={
+                "dry_run": True,
+                "settings": {
+                    "engine": engine,
+                    "libpath": libpath,
+                    "pdb": pdb,
+                    "n_repeat": n_repeat,
+                    "sample_num": sample_num,
+                    "max_iter": max_iter,
+                    "degrees": degrees,
+                    "nbits": nbits,
+                    "resultpath": resultpath,
+                    "min_score_cutoff": min_score_cutoff,
+                    "max_score_cutoff": max_score_cutoff,
+                    "is_dump": is_dump,
+                    "seed": seed,
+                },
+                "n_targets": len(undocked),
+                "n_initial_library": len(initial),
+                "n_restart": len(restart),
+                # 1サイクル目は sample_num + 初期化合物リストの件数
+                "n_first_cycle": sample_num + len(initial),
+                "planned_commands": [],
+                "estimated_seconds": None,
+            },
+            exit_code=ExitCode.OK,
+        )
+
+    dock = build_dock_function(
+        engine=engine,
+        pdb=pdb,
+        center=center,
+        size=size,
+        boxfile=boxfile,
+        n_repeat=n_repeat,
+        resultpath=resultpath,
+        idcol=idcol,
+        seed=seed,
+        is_dump=is_dump,
+        template_sdf=template_sdf,
+    )
+
+    def surrogate_factory() -> EnsembleSurrogate:
+        return EnsembleSurrogate(
+            trainer=OptunaLGBMFoldTrainer(seed=seed, time_budget_s=DEFAULT_TIME_BUDGET_S)
+        )
+
+    deps = Deps(
+        dock=dock,
+        surrogate_factory=surrogate_factory,
+        error_filter=build_error_filter(embed_seed=seed),
+    )
+
+    reports = run_active_learning(
+        state,
+        deps,
+        sample_num=sample_num,
+        max_iter=max_iter,
+        min_score_cutoff=min_score_cutoff,
+        max_score_cutoff=max_score_cutoff,
+        resultpath=resultpath,
+    )
+
+    return CommandResult(
+        payload={
+            "engine": engine,
+            "n_cycles": len(reports),
+            "n_docked": len(state.docked),
+            "n_undocked": len(state.undocked),
+            "n_initial_library": len(initial),
+            "n_restart": len(restart),
+            "cycles": [
+                {
+                    "cycle": report.cycle,
+                    "n_docked_now": report.n_docked_now,
+                    "n_trained_on": report.n_trained_on,
+                    "n_dropped_by_error_filter": report.partition.n_dropped,
+                    "trained": report.trained,
+                    "training_failures": report.training_failures,
+                    "train": stats_to_dict(report.train_stats),
+                    "test": stats_to_dict(report.test_stats),
+                    "outputs": report.outputs,
+                }
+                for report in reports
+            ],
+        },
+        exit_code=ExitCode.OK,
+    )
+
+
+__all__ = ["build_dock_function", "build_error_filter", "run_al"]

@@ -114,6 +114,8 @@ class CycleReport:
     partition: Partition
     n_docked_now: int
     n_trained_on: int
+    trained: bool
+    training_failures: list[str]
     train_stats: Any
     test_stats: Any
     outputs: dict[str, str]
@@ -166,10 +168,11 @@ def run_cycle(
     train_set, test_set = split_training_data(evaluated)
     state.test_set = test_set
     surrogate = deps.surrogate_factory()
+    trained = False
     if train_set:
         import numpy as np
 
-        surrogate.fit(
+        trained = surrogate.fit(
             stack_fingerprints(train_set),
             np.array([c["Docking"] for c in train_set], dtype=np.float64),
         )
@@ -230,6 +233,8 @@ def run_cycle(
         partition=partition,
         n_docked_now=len(partition.library),
         n_trained_on=len(train_set),
+        trained=trained,
+        training_failures=list(getattr(surrogate, "failures", [])),
         train_stats=train_stats,
         test_stats=test_stats,
         outputs={
