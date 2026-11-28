@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Final, Literal, TypeVar
 
@@ -265,13 +266,43 @@ def _json_schema(model: type[BaseModel]) -> dict[str, Any]:
     return model.model_json_schema(mode="serialization")
 
 
+def json_safe(value: Any) -> Any:
+    """JSON で表せない浮動小数（``NaN`` / ``inf``）を ``null`` に置き換える。
+
+    **これが無いと `--json` の約束が破れる。** Python の `json` は既定で
+    `NaN` や `Infinity` という裸の語を書くが、これは JSON の規格に無いので
+    `JSON.parse` のような厳密なパーサが失敗する。本ツールの標準出力は
+    「機械が読むもの」なので、終了コード0でも読めない出力を出してはいけない。
+
+    ドッキングの失敗は `Docking` が `NaN` という形で表され（PLAN.md §4.4-5）、
+    統計が未定義になる場合もあるため、実際に出てくる。
+
+    `NaN` は「未定義」であって 0 でも空文字でもないので、`null` に写す。
+    数値そのものは変えない（有限の値には一切触れない）。
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(item) for item in value]
+    return value
+
+
 def dumps_json(payload: Any) -> str:
     """``--json`` のときに標準出力へ出す文字列。
 
     前後に装飾を付けない。キーを並べ替えて差分を取りやすくする。
     日本語をそのまま出す（``ensure_ascii=False``）。
+    `NaN` / `inf` は `null` にする（:func:`json_safe`）。
     """
-    return json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2)
+    return json.dumps(
+        json_safe(payload),
+        ensure_ascii=False,
+        sort_keys=True,
+        indent=2,
+        allow_nan=False,  # 取りこぼしたら黙って出さずに失敗させる
+    )
 
 
 __all__ = [
@@ -284,6 +315,7 @@ __all__ = [
     "build_settings",
     "dumps_json",
     "get_schema",
+    "json_safe",
     "load_config_file",
     "merge_sources",
     "normalize_engine",

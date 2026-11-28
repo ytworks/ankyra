@@ -27,13 +27,15 @@ from ankyra.io.library import DEFAULT_ID_COLUMN, read_library
 from ankyra.io.results import (
     DOCK_RESULT_FILENAME,
     PROGRESS_FILENAME,
+    ProgressStamp,
     append_progress,
     load_progress,
+    settings_fingerprint,
     split_remaining,
     write_dock_results,
 )
 from ankyra.logging_setup import get_logger
-from ankyra.prep.cache import PrepCache
+from ankyra.prep.cache import PrepCache, file_sha256
 from ankyra.prep.commands import CommandResult
 from ankyra.prep.ligand import (
     remove_error_compounds,
@@ -156,9 +158,33 @@ def run_dock(
         if core_atom_mapping is not None:
             reference_info["n_core_atom_mapping"] = len(load_core_atom_mapping(core_atom_mapping))
 
-    # 再開: 既に終わった化合物を飛ばす
+    # 再開: 既に終わった化合物を飛ばす。
+    # **ID だけで突き合わせない。** その結果がどの入力から出たのかを一緒に記録し、
+    # 合わなければ止める（同じ ID で中身を差し替えた場合、受容体やボックスや
+    # 探索の強さを変えた場合）。
     progress_path = outdir / PROGRESS_FILENAME
-    completed = load_progress(progress_path) if resume else {}
+    stamp = ProgressStamp(
+        smiles_by_id=dict(zip(library.ids, library.smiles, strict=True)),
+        settings=settings_fingerprint(
+            {
+                "engine": engine_name,
+                # 受容体はパスではなく**内容**で見る。同じパスの別構造を捕まえる
+                "receptor": file_sha256(receptor.path),
+                "receptor_format": receptor.format,
+                "center": list(box.center),
+                "size": list(box.size),
+                "exhaustiveness": exhaustiveness,
+                "num_modes": num_modes,
+                "cpu_per_worker": cpu_per_worker,
+                "seed": seed,
+                "template_sdf": (file_sha256(template_sdf) if template_sdf is not None else None),
+                "core_atom_mapping": (
+                    file_sha256(core_atom_mapping) if core_atom_mapping is not None else None
+                ),
+            }
+        ),
+    )
+    completed = load_progress(progress_path, stamp=stamp) if resume else {}
     prepared_ids = [lig.id for lig in prepared.prepared]
     remaining_ids, already_done = split_remaining(prepared_ids, completed)
     if completed:
@@ -205,7 +231,7 @@ def run_dock(
             engine_settings = engine_impl.describe()
             if dump_poses:
                 outcomes = _keep_poses(outcomes, outdir / "poses")
-        append_progress(progress_path, outcomes)
+        append_progress(progress_path, outcomes, stamp=stamp)
 
     # 入力順に並べ直して書く（完了済みと今回の結果を合わせる）
     by_id = {o.compound_id: o for o in [*already_done, *outcomes]}

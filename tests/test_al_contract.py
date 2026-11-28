@@ -1,0 +1,251 @@
+"""`al` が呼び出し側に返すものの検査（レビュー [6][7][8][9] の再発防止）。
+
+ここで守るのは**出力の約束**である。どれもレビューで実際に踏まれた不具合で、
+共通しているのは「終了コード0で、誤った結果や読めない出力を返していた」点である。
+自動運用では次の工程に誤りがそのまま渡るので、個別に固定する。
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+from ankyra.cli import main
+from ankyra.errors import ExitCode
+
+FIXTURES = Path(__file__).parent / "fixtures"
+RECEPTOR = FIXTURES / "receptor.pdb"
+BOXFILE = FIXTURES / "box.csv"
+
+# 実物の Vina を使うテストは、無い環境では飛ばす（指示書9章）
+can_dock = shutil.which("vina") is not None and shutil.which("mk_prepare_receptor.py") is not None
+
+
+def write_library(path: Path, rows: list[tuple[str, str]]) -> Path:
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["ID", "SMILES"])
+        writer.writerows(rows)
+    return path
+
+
+def run(argv: list[str]) -> tuple[int, str]:
+    out = io.StringIO()
+    code = main(argv, stdout=out)
+    return code, out.getvalue()
+
+
+def al_argv(library: Path, resultpath: Path, **extra: str) -> list[str]:
+    argv = [
+        "al",
+        "--libpath",
+        str(library),
+        "--pdb",
+        str(RECEPTOR),
+        "--boxfile",
+        str(BOXFILE),
+        "--sf-name",
+        "vina",
+        "--resultpath",
+        str(resultpath),
+        "--json",
+    ]
+    for key, value in extra.items():
+        argv += [f"--{key.replace('_', '-')}", value]
+    return argv
+
+
+# --------------------------------------------------------------------------
+# [8] 標準出力は厳密な JSON でなければならない
+# --------------------------------------------------------------------------
+@pytest.mark.slow
+@pytest.mark.skipif(not can_dock, reason="vina か Meeko が無い")
+def test_json_output_has_no_bare_nan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """**未定義の統計を裸の `NaN` で出さない。**
+
+    Python の `json` は既定で `NaN` という JSON に無い語を書く。終了コード0でも
+    `JSON.parse` 相当が失敗し、エージェントが結果を受け取れない。
+    1化合物1サイクルだと相関係数などが未定義になるので、実際に出てくる。
+    """
+    monkeypatch.chdir(tmp_path)
+    library = write_library(tmp_path / "lib.csv", [("A", "CCO"), ("B", "CCC")])
+    code, stdout = run(
+        al_argv(library, tmp_path / "out", sample_num="1", max_iter="1", n_repeat="1", seed="1")
+    )
+    assert code in (ExitCode.OK, ExitCode.PARTIAL), stdout
+    assert "NaN" not in stdout, "裸の NaN が出ている"
+    assert "Infinity" not in stdout, "裸の Infinity が出ている"
+
+    # 厳密なパーサ（JSON の規格どおり）で読めることを確かめる
+    def reject(constant: str) -> object:
+        raise AssertionError(f"JSON に無い語が出ている: {constant}")
+
+    payload = json.loads(stdout, parse_constant=reject)
+    assert payload["engine"] == "vina"
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not can_dock, reason="vina か Meeko が無い")
+def test_undefined_statistics_become_null(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """未定義の統計は `null` になる（0 や空文字ではない）。"""
+    monkeypatch.chdir(tmp_path)
+    library = write_library(tmp_path / "lib.csv", [("A", "CCO"), ("B", "CCC")])
+    _, stdout = run(
+        al_argv(library, tmp_path / "out", sample_num="1", max_iter="1", n_repeat="1", seed="1")
+    )
+    cycles = json.loads(stdout)["cycles"]
+    assert cycles, "サイクルの記録が無い"
+    stats = cycles[0]["train"]
+    # 1件では相関係数が定義できないので null になる。0.0 だと「無相関」と読めてしまう
+    for key, value in stats.items():
+        assert value is None or isinstance(value, (int, float)), f"{key} が数でも null でもない"
+
+
+# --------------------------------------------------------------------------
+# [9] 全件失敗で成功を返さない
+# --------------------------------------------------------------------------
+def test_all_docking_failures_give_exit_code_three(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**ドッキングが全件失敗したら部分失敗コード3を返す。**
+
+    失敗した化合物を計算済み一覧に残す §4.4-5 の判断は維持したまま、
+    「スコアが付いた件数」を別に数えて終了コードに反映する。
+    エンジンが無い環境では終了コード4になるので、ここでは偽のエンジンで失敗させる。
+    """
+    monkeypatch.chdir(tmp_path)
+    library = write_library(tmp_path / "lib.csv", [("A", "CCO"), ("B", "CCC"), ("C", "CCN")])
+
+    import ankyra.al.commands as commands
+
+    def failing_dock_factory(**_: object) -> object:
+        def dock(compounds: list[dict[str, object]]) -> dict[str, float]:
+            # エンジンの失敗は NaN として返ってくる（engines/base.py の約束）
+            return {str(c["ID"]): float("nan") for c in compounds}
+
+        return dock
+
+    monkeypatch.setattr(commands, "build_dock_function", failing_dock_factory)
+    code, stdout = run(al_argv(library, tmp_path / "out", sample_num="2", max_iter="1", seed="1"))
+    payload = json.loads(stdout)
+    assert payload["n_scored"] == 0, "スコアが付いた件数が0でない"
+    assert payload["n_failed"] >= 2, payload
+    assert code == ExitCode.PARTIAL, f"終了コードが3でなく {code}"
+    # 失敗した化合物は計算済み一覧に残る（§4.4-5 の判断は変えない）
+    assert payload["n_docked"] >= 2
+
+
+# --------------------------------------------------------------------------
+# [6] リストをまたいだ ID の衝突
+# --------------------------------------------------------------------------
+def test_same_id_for_different_compounds_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**主リストと初期リストで同じ ID が別の化合物を指していたら計算前に止める。**
+
+    結果は `{ID: スコア}` の辞書で化合物に戻すので、放っておくと片方のスコアが
+    両方の行に書かれる（レビューで終了コード0のまま再現した）。
+    """
+    monkeypatch.chdir(tmp_path)
+    main_lib = write_library(tmp_path / "main.csv", [("x", "CCO")])
+    initial = write_library(tmp_path / "initial.csv", [("x", "CCN")])
+    code, stdout = run(
+        al_argv(main_lib, tmp_path / "out", sample_num="1", max_iter="1")
+        + ["--initial-libpath", str(initial)]
+    )
+    assert code == ExitCode.USAGE, stdout
+
+
+def test_same_id_for_the_same_compound_is_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同じ ID で SMILES も同じなら止めない（スコアが同じなので結果は壊れない）。"""
+    monkeypatch.chdir(tmp_path)
+    main_lib = write_library(tmp_path / "main.csv", [("x", "CCO"), ("y", "CCC")])
+    initial = write_library(tmp_path / "initial.csv", [("x", "CCO")])
+    code, stdout = run(
+        al_argv(main_lib, tmp_path / "out", sample_num="1", max_iter="1")
+        + ["--initial-libpath", str(initial), "--dry-run"]
+    )
+    assert code == ExitCode.OK, stdout
+
+
+# --------------------------------------------------------------------------
+# [7] 選ばれなかった不正な SMILES で全体が落ちない
+# --------------------------------------------------------------------------
+def test_unreadable_smiles_does_not_stop_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**読めない SMILES の行があっても、正常な化合物の計算は完走する。**
+
+    レビューでは、選ばれなかった行の `FP=None` が予測の `np.stack` に混ざって
+    能動学習全体が落ち、初回の結果もチェックポイントも保存されなかった。
+    落とした件数と理由は出力に残す。
+    """
+    monkeypatch.chdir(tmp_path)
+    rows = [(f"C{index:02d}", "CCO") for index in range(6)]
+    rows[2] = ("C02", "?")  # 読めない行を真ん中に置く
+    library = write_library(tmp_path / "lib.csv", rows)
+
+    import ankyra.al.commands as commands
+
+    def dock_factory(**_: object) -> object:
+        def dock(compounds: list[dict[str, object]]) -> dict[str, float]:
+            return {str(c["ID"]): -5.0 for c in compounds}
+
+        return dock
+
+    monkeypatch.setattr(commands, "build_dock_function", dock_factory)
+    outdir = tmp_path / "out"
+    code, stdout = run(al_argv(library, outdir, sample_num="2", max_iter="2", seed="4"))
+    payload = json.loads(stdout)
+
+    assert code == ExitCode.PARTIAL, f"落とした行があるので3を期待したが {code}"
+    unreadable = [item for item in payload["failed"] if item["reason"] == "unreadable_smiles"]
+    assert [item["id"] for item in unreadable] == ["C02"], payload["failed"]
+    assert payload["n_cycles"] == 2, "サイクルが完走していない"
+    assert payload["n_scored"] >= 4, payload
+    # 出力とチェックポイントが残っている
+    assert (outdir / "docked_library_iter_1.csv").is_file()
+    assert (outdir / "al_state.json").is_file()
+
+
+def test_dropping_unreadable_rows_does_not_shift_the_random_values(tmp_path: Path) -> None:
+    """**読めない行を落としても、残る行の初期値は変わらない。**
+
+    3.3.1 は「化合物リストの行数ぶんの乱数を一度に生成」すると決めている。
+    読み込む前に行を減らすと乱数列全体がずれて、不正な行の有無で選択が変わる。
+    割り当ててから落とすので、そうならない。
+    """
+    from ankyra.al.library import Featurizer, drop_unfeaturizable, load_main_library
+    from ankyra.al.rng import rand_array
+    from ankyra.al.rng import seed as seed_global
+
+    featurizer = Featurizer(radius=2, nbits=64)
+    good = write_library(
+        tmp_path / "good.csv", [("A", "CCO"), ("B", "CCC"), ("C", "CCN"), ("D", "CCF")]
+    )
+    # 3行目だけ読めない。他の行は同じ
+    mixed = write_library(
+        tmp_path / "mixed.csv", [("A", "CCO"), ("B", "CCC"), ("C", "?"), ("D", "CCF")]
+    )
+
+    seed_global(7)
+    from_good = load_main_library(good, featurizer=featurizer, rand=rand_array)
+    seed_global(7)
+    from_mixed, dropped = drop_unfeaturizable(
+        load_main_library(mixed, featurizer=featurizer, rand=rand_array), libname="mixed"
+    )
+
+    assert [item["id"] for item in dropped] == ["C"]
+    kept_values = {c["ID"]: c["Docking"] for c in from_mixed}
+    all_values = {c["ID"]: c["Docking"] for c in from_good}
+    for compound_id, value in kept_values.items():
+        assert value == all_values[compound_id], f"{compound_id} の初期値がずれた"

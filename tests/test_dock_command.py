@@ -404,30 +404,40 @@ def test_resolved_engine_settings_are_reported(
     assert settings["cpu_per_worker"] == 1, "既定は1化合物1プロセスで --cpu 1"
 
 
+@pytest.mark.slow
+@pytest.mark.skipif(not can_dock, reason="vina か Meeko が無い")
 def test_engine_settings_is_null_when_nothing_was_docked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """全件が再開で済んだときはエンジンを立てないので null になる。
 
     鍵は常にあり、値が無いことだけを表す（鍵の有無で場合分けさせない）。
+
+    記録は**実際に1回計算して作る。** 手で書いた記録には入力の指紋が無く、
+    再開が正しく拒否されるようになったため（レビュー [4] の修正）。
     """
     monkeypatch.chdir(tmp_path)
     outdir = tmp_path / "out"
-    outdir.mkdir()
     library = small_library(tmp_path, 1)
-    # 1件だけの化合物リストに対して、その1件を完了済みとして記録しておく。
-    # 記録の形は append_progress が書くものに合わせる
-    import csv
-
-    from ankyra.engines.base import DockOutcome
-    from ankyra.io.results import append_progress
-
-    with library.open(encoding="utf-8") as handle:
-        compound_id = next(csv.DictReader(handle))["ID"]
-    append_progress(
-        outdir / "progress.jsonl",
-        [DockOutcome(compound_id=compound_id, score=-5.0, intra=-1.0, elapsed_s=0.1)],
+    first_code, first_out = run(
+        [
+            "dock",
+            "--engine",
+            "vina",
+            "--pdb",
+            str(RECEPTOR),
+            "--libpath",
+            str(library),
+            "--boxfile",
+            str(BOXFILE),
+            "--resultpath",
+            str(outdir),
+            "--exhaustiveness",
+            "1",
+            "--json",
+        ]
     )
+    assert first_code == ExitCode.OK, first_out
 
     code, stdout = run(
         [
@@ -442,6 +452,8 @@ def test_engine_settings_is_null_when_nothing_was_docked(
             str(BOXFILE),
             "--resultpath",
             str(outdir),
+            "--exhaustiveness",
+            "1",
             "--resume",
             "--json",
         ]
@@ -452,3 +464,96 @@ def test_engine_settings_is_null_when_nothing_was_docked(
     assert payload["engine_settings"] is None, (
         f"エンジンを立てていないのに設定が入っている: {payload['engine_settings']}"
     )
+
+
+# --------------------------------------------------------------------------
+# [4] --resume が別の計算のスコアを再利用しない
+# --------------------------------------------------------------------------
+def dock_argv(library: Path, outdir: Path, *extra: str) -> list[str]:
+    return [
+        "dock",
+        "--engine",
+        "vina",
+        "--pdb",
+        str(RECEPTOR),
+        "--libpath",
+        str(library),
+        "--boxfile",
+        str(BOXFILE),
+        "--resultpath",
+        str(outdir),
+        "--exhaustiveness",
+        "1",
+        "--json",
+        *extra,
+    ]
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not can_dock, reason="vina か Meeko が無い")
+def test_resume_refuses_when_the_compound_behind_an_id_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**同じ ID で中身を差し替えた再開を拒否する。**
+
+    レビューで再現した不具合そのもの。`A,CCO` を計算した後、同じ出力先で
+    `A,c1ccccc1` に変えて再開すると、終了0・`n_resumed=1` で
+    `A,c1ccccc1,-2.555` が返っていた（-2.555 はエタノールのスコア）。
+    自動運用では誤ったスコアがそのまま次工程に渡る。
+    """
+    monkeypatch.chdir(tmp_path)
+    outdir = tmp_path / "out"
+    first = tmp_path / "first.csv"
+    first.write_text("ID,SMILES\nA,CCO\n", encoding="utf-8")
+    code, stdout = run(dock_argv(first, outdir))
+    assert code == ExitCode.OK, stdout
+    original = json.loads(stdout)["summary"]["best_score"]
+
+    swapped = tmp_path / "swapped.csv"
+    swapped.write_text("ID,SMILES\nA,c1ccccc1\n", encoding="utf-8")
+    code, stdout = run(dock_argv(swapped, outdir, "--resume"))
+    assert code == ExitCode.USAGE, f"拒否されていない（終了コード {code}）: {stdout}"
+
+    # 元の結果は壊れていない（拒否なので何も書かない）
+    rows = (outdir / "docking_results.csv").read_text(encoding="utf-8").splitlines()
+    assert "CCO" in rows[1], rows
+    assert str(original) in rows[1], rows
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not can_dock, reason="vina か Meeko が無い")
+def test_resume_refuses_when_score_affecting_settings_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**スコアに効く設定を変えた再開を拒否する。**
+
+    探索の強さを変えれば別のスコアになるので、前回の値をそのまま使ってはいけない。
+    """
+    monkeypatch.chdir(tmp_path)
+    outdir = tmp_path / "out"
+    library = tmp_path / "lib.csv"
+    library.write_text("ID,SMILES\nA,CCO\n", encoding="utf-8")
+    code, stdout = run(dock_argv(library, outdir))
+    assert code == ExitCode.OK, stdout
+
+    argv = dock_argv(library, outdir, "--resume")
+    argv[argv.index("--exhaustiveness") + 1] = "4"
+    code, stdout = run(argv)
+    assert code == ExitCode.USAGE, f"拒否されていない（終了コード {code}）: {stdout}"
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not can_dock, reason="vina か Meeko が無い")
+def test_resume_works_when_the_input_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同じ入力・同じ設定なら再開できる（拒否が厳しすぎないことの確認）。"""
+    monkeypatch.chdir(tmp_path)
+    outdir = tmp_path / "out"
+    library = tmp_path / "lib.csv"
+    library.write_text("ID,SMILES\nA,CCO\nB,CCC\n", encoding="utf-8")
+    code, _ = run(dock_argv(library, outdir))
+    assert code == ExitCode.OK
+    code, stdout = run(dock_argv(library, outdir, "--resume"))
+    assert code == ExitCode.OK, stdout
+    assert json.loads(stdout)["n_resumed"] == 2

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,8 @@ from ankyra.al.checkpoint import load_state, save_state
 from ankyra.al.compound import Compound
 from ankyra.al.library import (
     Featurizer,
+    check_id_collisions,
+    drop_unfeaturizable,
     is_skip,
     load_initial_library,
     load_main_library,
@@ -39,6 +42,22 @@ from ankyra.prep.commands import CommandResult
 from ankyra.report import LOG_FILENAME, output_path, stats_to_dict
 
 log = get_logger("al")
+
+
+def _content_key(path: str | Path | None) -> str | None:
+    """ファイルを**内容**で識別する鍵。再開の可否の比較に使う。
+
+    パスで比べると、同じパスの中身を差し替えて再開したときに素通りする。
+    ファイルが無い場合はパスをそのまま返す（存在しない入力は後段で弾かれる）。
+    """
+    if path is None:
+        return None
+    from ankyra.prep.cache import file_sha256
+
+    target = Path(str(path))
+    if not target.is_file():
+        return str(path)
+    return f"{target.name}:{file_sha256(target)[:16]}"
 
 
 def build_error_filter(*, embed_seed: int | None) -> ErrorFilter:
@@ -175,15 +194,18 @@ def run_al(
     seed_global(seed)
     featurizer = Featurizer(radius=degrees, nbits=nbits)
 
-    # 再開の可否に効く設定。状態ファイルに入れて次回と突き合わせる
+    # 再開の可否に効く設定。状態ファイルに入れて次回と突き合わせる。
+    # **ファイルはパスではなく内容で見る。** 同じパスの受容体を別の構造に、
+    # 同じパスの化合物リストを別の中身に差し替えて再開した場合も捕まえる必要がある
+    # （パスだけ比べていると通ってしまい、別の条件の結果が混ざる）。
     resume_values = {
-        "libpath": libpath,
-        "initial_libpath": initial_libpath,
-        "restart_path": restart_path,
-        "pdb": pdb,
+        "libpath": _content_key(libpath),
+        "initial_libpath": _content_key(initial_libpath),
+        "restart_path": None if is_skip(restart_path) else _content_key(restart_path),
+        "pdb": _content_key(pdb),
         "center": center,
         "size": size,
-        "boxfile": boxfile,
+        "boxfile": _content_key(boxfile),
         "sf_name": engine,
         "idcol": idcol,
         "degrees": degrees,
@@ -192,7 +214,7 @@ def run_al(
         "min_score_cutoff": min_score_cutoff,
         "max_score_cutoff": max_score_cutoff,
         "n_repeat": n_repeat,
-        "template_sdf": template_sdf,
+        "template_sdf": _content_key(template_sdf),
         "seed": seed,
     }
 
@@ -202,6 +224,8 @@ def run_al(
         state = load_state(resultpath, settings=resume_values, featurize=featurizer)
         initial_count = state.n_initial_library
         restart_count = 0
+        # 再開時は状態ファイルの化合物を使うので、読み込み時の検査は済んでいる
+        unreadable = []
     else:
         # 3.3.1 の初期値。主リストだけが乱数を使う
         main = load_main_library(libpath, idcol=idcol, featurizer=featurizer, rand=rand_array)
@@ -215,6 +239,25 @@ def run_al(
             if is_skip(restart_path)
             else load_restart_library(str(restart_path), idcol=idcol, featurizer=featurizer)
         )
+
+        # **ID の衝突を3つのリストを横断して調べる。** 計算結果は ID をキーにした
+        # 辞書で化合物に戻すので、別のファイルの別の化合物が同じ ID を持っていると
+        # 片方のスコアが両方に書かれる。計算を始める前に止める。
+        check_id_collisions(
+            [
+                (Path(libpath).stem, main),
+                (Path(initial_libpath).stem if initial_libpath else "initial", initial),
+                (Path(str(restart_path)).stem if not is_skip(restart_path) else "restart", restart),
+            ]
+        )
+
+        # SMILES が読めずフィンガープリントを作れない行を落とす。
+        # **乱数を割り当てた後に落とす**ので、残る行の初期値は変わらない（3.3.1）。
+        main, dropped_main = drop_unfeaturizable(main, libname=Path(libpath).stem)
+        initial, dropped_initial = drop_unfeaturizable(initial, libname="initial")
+        restart, dropped_restart = drop_unfeaturizable(restart, libname="restart")
+        unreadable = [*dropped_initial, *dropped_main, *dropped_restart]
+
         undocked: list[Compound] = [*initial, *main]
         state = ALState(
             docked=list(restart),
@@ -298,11 +341,28 @@ def run_al(
         on_cycle_end=checkpoint,
     )
 
+    # ドッキングが失敗した化合物は `Docking` が NaN のまま計算済み一覧に残る
+    # （PLAN.md §4.4-5 の判断。これは維持する）。だが**終了コードを常に0にすると、
+    # 成功したスコアが0件でも呼び出し側は次の工程に進んでしまう。**
+    # 失敗した化合物を数え、1件でもあれば共通の部分失敗コード3を返す。
+    failed = [
+        {"id": item["ID"], "reason": "engine_failed", "cycle_libname": item["Libname"]}
+        for item in state.docked
+        if math.isnan(item["Docking"])
+    ]
+    n_scored = len(state.docked) - len(failed)
+
     return CommandResult(
         payload={
             "engine": engine,
             "n_cycles": len(reports),
             "n_docked": len(state.docked),
+            # 実際にスコアが付いた件数。`n_docked` には失敗も入っているので
+            # 「成功したか」はこちらで判断する
+            "n_scored": n_scored,
+            "n_failed": len(failed) + len(unreadable),
+            # 読めなかった SMILES と、エンジンが失敗した化合物を分けて出す
+            "failed": [*unreadable, *failed],
             "n_undocked": len(state.undocked),
             "n_initial_library": initial_count,
             "n_restart": restart_count,
@@ -322,7 +382,7 @@ def run_al(
                 for report in reports
             ],
         },
-        exit_code=ExitCode.OK,
+        exit_code=ExitCode.OK if not (failed or unreadable) else ExitCode.PARTIAL,
     )
 
 

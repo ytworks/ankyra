@@ -192,8 +192,106 @@ def is_skip(value: str | None) -> bool:
 __all__ = [
     "SKIP_MARKER",
     "Featurizer",
+    "check_id_collisions",
+    "drop_unfeaturizable",
     "is_skip",
     "load_initial_library",
     "load_main_library",
     "load_restart_library",
 ]
+
+
+def drop_unfeaturizable(
+    compounds: list[Compound], *, libname: str
+) -> tuple[list[Compound], list[dict[str, str]]]:
+    """フィンガープリントを作れなかった行を落とす。落とした分を返す。
+
+    `Featurizer` は RDKit が読めない SMILES に対して ``None`` を返す。
+    そのままにすると、**選ばれなかった行でも**予測の段で
+    ``np.stack`` が ``None`` を掴んで能動学習全体が落ちる（1行の不正な SMILES で
+    正常な化合物のドッキング結果もチェックポイントも失われる）。
+
+    **落とすのは乱数を割り当てた後である。** 3.3.1 は「化合物リストの行数ぶんの
+    乱数を一度に生成」すると決めているので、読み込む前に行を減らすと乱数列全体が
+    変わってしまう。行数ぶん生成して割り当て、そのあとで落とす。
+    こうすれば残った行の初期値は、不正な行があってもなくても同じになる。
+
+    3.3.4 のエラー化合物除去（選択後に効く）と役割は同じで、こちらは
+    「そもそも特徴量が作れない」行を最初に外すものである。
+    """
+    kept: list[Compound] = []
+    dropped: list[dict[str, str]] = []
+    for compound in compounds:
+        if compound["FP"] is None:
+            dropped.append(
+                {
+                    "id": compound["ID"],
+                    "smiles": compound["SMILES"],
+                    "reason": "unreadable_smiles",
+                    "detail": "RDKit がこの SMILES を読めないのでフィンガープリントを作れない",
+                    "libname": libname,
+                }
+            )
+        else:
+            kept.append(compound)
+    if dropped:
+        log.warning(
+            "SMILES を読めない化合物を %d 件落とした（%s、残り %d 件）",
+            len(dropped),
+            libname,
+            len(kept),
+            extra={"n_dropped": len(dropped), "libname": libname},
+        )
+    return kept, dropped
+
+
+def check_id_collisions(groups: list[tuple[str, list[Compound]]]) -> None:
+    """複数の化合物リストを横断して ID の衝突を調べる。
+
+    **各ファイル内の重複検査だけでは足りない。** ドッキングの結果は
+    ``{ID: スコア}`` の辞書で化合物に戻すので、主リストと初期リストに同じ ID の
+    別の化合物があると、**片方のスコアが両方の行に書かれる**（終了コード0のまま）。
+
+    同じ ID で **SMILES が違う**場合は別の化合物なので、計算を始める前に止める。
+    同じ ID で SMILES も同じ場合は、同じ化合物を二重に数えているだけなので
+    警告にとどめる（スコアは同じ値になるため結果は壊れない）。
+
+    Raises:
+        UsageError: 同じ ID が別の SMILES を指している場合。該当行を列挙する。
+    """
+    seen: dict[str, tuple[str, str]] = {}
+    conflicts: list[str] = []
+    duplicates: list[str] = []
+    for libname, compounds in groups:
+        for compound in compounds:
+            key = compound["ID"]
+            if key not in seen:
+                seen[key] = (compound["SMILES"], libname)
+                continue
+            previous_smiles, previous_lib = seen[key]
+            if previous_smiles == compound["SMILES"]:
+                duplicates.append(f"{key}（{previous_lib} と {libname}）")
+            else:
+                conflicts.append(
+                    f"{key}: {previous_lib} では {previous_smiles}、"
+                    f"{libname} では {compound['SMILES']}"
+                )
+
+    if duplicates:
+        log.warning(
+            "同じ ID と同じ SMILES の行が %d 件ある: %s",
+            len(duplicates),
+            " / ".join(duplicates[:5]),
+            extra={"n_duplicates": len(duplicates)},
+        )
+    if conflicts:
+        from ankyra.errors import ErrorCode, UsageError
+
+        shown = " / ".join(conflicts[:10])
+        more = f"（ほか {len(conflicts) - 10} 件）" if len(conflicts) > 10 else ""
+        raise UsageError(
+            ErrorCode.INVALID_LIBRARY_CSV,
+            f"同じ ID が別の化合物を指している: {shown}{more}",
+            "ID は計算結果を化合物に戻す鍵なので、リストをまたいで一意にすること。"
+            "このまま計算すると片方のスコアが両方の行に書かれる",
+        )
