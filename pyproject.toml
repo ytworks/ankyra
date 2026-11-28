@@ -28,6 +28,9 @@ dependencies = [
   "pyyaml>=6.0",
   "pydantic>=2.9",
   "rdkit>=2024.3.1",
+  # 配位子の PDBQT 化の第一選択。Vina は PDBQT しか受け取らない。
+  # ADFRsuite は conda-forge に無いので（docs/engines.md §3）、これを既定の経路にする。
+  "meeko>=0.8",
   "scikit-learn>=1.4",
   "lightgbm>=4.5",
   "optuna>=5.0",
