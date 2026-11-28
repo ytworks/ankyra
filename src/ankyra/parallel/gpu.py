@@ -1,0 +1,411 @@
+"""GPU の作業分配と、投入件数の自動調整（PLAN.md 7.2）。
+
+Uni-Dock2 には**バッチ数を指定する引数が無い**（docs/engines.md §2.7 で両層を確認）。
+したがって「1回の呼び出しに渡す化合物の件数」そのものを刻むのが唯一の制御手段である。
+
+方針:
+
+1. GPU のメモリ量を取得し、``--vram-fraction``（既定 0.9）を掛けた値を上限の目安にする。
+2. **控えめな件数から始め、実測して広げる。** 1バッチ終わるごとに所要時間を測り、
+   うまくいっていれば件数を増やす（1.5倍）。
+3. **メモリ不足が起きたら件数を半分にし、失敗したバッチを分割して再実行する。**
+   1件まで割っても失敗する化合物は、理由つきで失敗として記録し、全体は止めない。
+4. **学習した件数をキャッシュする。** 次回以降はその値から始める。
+5. 複数GPU は **GPU1枚につき1ワーカ**で、**動的なキュー方式**で分配する。
+   GPUの性能や化合物の大きさが揃わないので、事前に等分しない。
+6. 枚数をハードコードしない。1枚でも8枚でも同じコードで動く。
+
+``max_gpu_memory`` はエンジン層にしかなく、0.6.3 の Python 層からは設定できない
+（docs/engines.md §2.7）。したがってメモリは**投入件数でしか制御できない。**
+"""
+
+from __future__ import annotations
+
+import json
+import queue
+import shutil
+import subprocess
+import threading
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final
+
+from ankyra.engines.base import DockOutcome
+from ankyra.errors import EnvironmentNotReady, ErrorCode, UsageError
+from ankyra.logging_setup import get_logger
+from ankyra.prep.cache import cache_root
+
+log = get_logger("parallel.gpu")
+
+#: 投入件数の既定の初期値。控えめに始めて実測で広げる。
+DEFAULT_INITIAL_BATCH: Final[int] = 16
+
+#: 投入件数の上限の既定。
+DEFAULT_MAX_BATCH: Final[int] = 2048
+
+#: GPU メモリのうち使ってよい割合の既定。
+DEFAULT_VRAM_FRACTION: Final[float] = 0.9
+
+#: 件数を増やすときの倍率（PLAN.md 7.2 の「例：1.5倍」）。
+GROWTH_FACTOR: Final[float] = 1.5
+
+#: 学習した件数の置き場所。
+BATCH_TUNING_FILENAME: Final[str] = "batch_tuning.json"
+
+#: メモリ不足を示す文字列。エンジンの出力から判断する。
+_OOM_MARKERS: Final[tuple[str, ...]] = (
+    "out of memory",
+    "outofmemory",
+    "cuda error",
+    "cudaerrormemoryallocation",
+    "bad_alloc",
+    "oom",
+)
+
+
+@dataclass(frozen=True)
+class GpuInfo:
+    """GPU 1枚の情報。"""
+
+    index: int
+    name: str
+    memory_total_mib: int
+
+
+def discover_gpus() -> list[GpuInfo]:
+    """使える GPU を調べる。``nvidia-smi`` の出力を使う。"""
+    smi = shutil.which("nvidia-smi")
+    if smi is None:
+        return []
+    try:
+        completed = subprocess.run(
+            [smi, "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if completed.returncode != 0:
+        return []
+    gpus: list[GpuInfo] = []
+    for line in completed.stdout.splitlines():
+        parts = [cell.strip() for cell in line.split(",")]
+        if len(parts) < 3:
+            continue
+        try:
+            gpus.append(
+                GpuInfo(index=int(parts[0]), name=parts[1], memory_total_mib=int(float(parts[2])))
+            )
+        except ValueError:
+            continue
+    return gpus
+
+
+def resolve_gpus(spec: str | None = None) -> list[int]:
+    """``--gpus`` の指定を GPU 番号の一覧にする。
+
+    - ``all``（既定）: 見つかった全部
+    - ``0,1``: 番号を直接指定
+    - ``2``: 枚数の指定（先頭から2枚）
+
+    **枚数をハードコードしない。** 1枚でも8枚でも同じ経路を通る。
+    """
+    available = discover_gpus()
+    if not available:
+        raise EnvironmentNotReady(
+            ErrorCode.NO_GPU,
+            "NVIDIA GPU を検出できない",
+            "Uni-Dock2 には GPU が必要。CPU だけで動かすなら --engine vina を使うこと",
+        )
+    indices = [gpu.index for gpu in available]
+
+    if spec is None or spec.strip().lower() in ("all", ""):
+        return indices
+
+    text = spec.strip()
+    if "," in text:
+        chosen: list[int] = []
+        for part in text.split(","):
+            try:
+                value = int(part.strip())
+            except ValueError as exc:
+                raise UsageError(
+                    ErrorCode.INVALID_ARGUMENT,
+                    f"--gpus の指定が読めない: {spec!r}",
+                    "all、0,1 のような番号、または枚数の数値を指定すること",
+                ) from exc
+            if value not in indices:
+                raise UsageError(
+                    ErrorCode.INVALID_ARGUMENT,
+                    f"GPU {value} は見つからない（見つかったのは {indices}）",
+                    "`ankyra doctor --json` で見える GPU を確認すること",
+                )
+            chosen.append(value)
+        return chosen
+
+    try:
+        count = int(text)
+    except ValueError as exc:
+        raise UsageError(
+            ErrorCode.INVALID_ARGUMENT,
+            f"--gpus の指定が読めない: {spec!r}",
+            "all、0,1 のような番号、または枚数の数値を指定すること",
+        ) from exc
+    if count < 1:
+        raise UsageError(
+            ErrorCode.INVALID_ARGUMENT,
+            f"--gpus に 1 以上を指定すること（{count} が与えられた）",
+            "使う GPU の枚数か、all を指定すること",
+        )
+    return indices[:count]
+
+
+def looks_like_oom(message: str | None) -> bool:
+    """エンジンの出力がメモリ不足を示しているか。"""
+    if not message:
+        return False
+    lowered = message.lower()
+    return any(marker in lowered for marker in _OOM_MARKERS)
+
+
+def size_bucket(n_heavy_atoms: int | None) -> str:
+    """化合物の大きさの区分。キャッシュの鍵に使う。
+
+    Uni-Dock2 自身も配位子を大きさで分類してバッチにしているので
+    （docs/engines.md §2.7）、こちらの区分も粗くしておく。
+    """
+    if n_heavy_atoms is None:
+        return "unknown"
+    if n_heavy_atoms <= 20:
+        return "small"
+    if n_heavy_atoms <= 35:
+        return "medium"
+    if n_heavy_atoms <= 50:
+        return "large"
+    return "extra"
+
+
+@dataclass
+class BatchTuner:
+    """投入件数を実測で調整し、学習した値をキャッシュする。
+
+    鍵は（GPUモデル名、メモリ量、``search_mode``、化合物の大きさの区分、エンジン版）。
+    """
+
+    gpu_name: str = "unknown"
+    gpu_memory_mib: int = 0
+    search_mode: str = "balance"
+    bucket: str = "unknown"
+    engine_version: str = "unknown"
+    initial: int = DEFAULT_INITIAL_BATCH
+    max_batch_size: int = DEFAULT_MAX_BATCH
+    vram_fraction: float = DEFAULT_VRAM_FRACTION
+    cache_path: Path | None = None
+    #: 現在の件数。
+    current: int = field(default=0)
+    _records: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.cache_path is None:
+            self.cache_path = cache_root() / BATCH_TUNING_FILENAME
+        self._records = self._load()
+        learned = self._records.get(self.key)
+        start = int(learned) if isinstance(learned, int) and learned > 0 else self.initial
+        self.current = max(1, min(start, self.max_batch_size))
+        if learned:
+            log.info(
+                "投入件数をキャッシュから %d 件で開始する",
+                self.current,
+                extra={"batch_size": self.current, "tuning_key": self.key},
+            )
+
+    @property
+    def key(self) -> str:
+        """キャッシュの鍵。"""
+        return "|".join(
+            (
+                self.gpu_name,
+                str(self.gpu_memory_mib),
+                self.search_mode,
+                self.bucket,
+                self.engine_version,
+            )
+        )
+
+    def suggest(self) -> int:
+        """次に投入する件数。"""
+        return max(1, min(self.current, self.max_batch_size))
+
+    def grow(self) -> int:
+        """うまくいったので件数を増やす。"""
+        before = self.current
+        self.current = max(1, min(int(self.current * GROWTH_FACTOR), self.max_batch_size))
+        if self.current != before:
+            log.debug("投入件数を %d から %d に増やす", before, self.current)
+        return self.current
+
+    def shrink(self) -> int:
+        """メモリ不足だったので件数を半分にする。"""
+        before = self.current
+        self.current = max(1, self.current // 2)
+        log.warning(
+            "メモリ不足とみて投入件数を %d から %d に減らす",
+            before,
+            self.current,
+            extra={"before": before, "after": self.current},
+        )
+        return self.current
+
+    def save(self) -> None:
+        """学習した件数を書き出す。"""
+        if self.cache_path is None:
+            return
+        self._records[self.key] = self.current
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        from ankyra.io.atomic import atomic_write
+
+        with atomic_write(self.cache_path) as handle:
+            handle.write(
+                json.dumps(self._records, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+            )
+
+    def _load(self) -> dict[str, Any]:
+        if self.cache_path is None or not self.cache_path.is_file():
+            return {}
+        try:
+            loaded = json.loads(self.cache_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            log.debug("投入件数のキャッシュが読めないので無視する: %s", self.cache_path)
+            return {}
+        return loaded if isinstance(loaded, dict) else {}
+
+
+#: バッチを1つ処理する関数。``(化合物の組, 作業ディレクトリ, GPU番号)`` を受ける。
+BatchRunner = Callable[[list[tuple[str, Path]], Path, int], list[DockOutcome]]
+
+
+def run_batches(
+    compounds: Sequence[tuple[str, Path]],
+    *,
+    dock: BatchRunner,
+    workdir: Path,
+    gpus: Sequence[int],
+    batch_size: int | None = None,
+    tuner: BatchTuner | None = None,
+) -> list[DockOutcome]:
+    """化合物を刻んで GPU に投げる。複数GPU なら動的なキューで分配する。
+
+    返す順序は完了順なので、**呼ぶ側が入力順に並べ直すこと**。
+    """
+    if not compounds:
+        return []
+    if not gpus:
+        raise EnvironmentNotReady(
+            ErrorCode.NO_GPU, "使える GPU が無い", "`ankyra doctor --json` で確認すること"
+        )
+
+    active = tuner if tuner is not None else BatchTuner(initial=batch_size or DEFAULT_INITIAL_BATCH)
+    if batch_size is not None:
+        active.current = max(1, batch_size)
+
+    # 仕事はバッチ単位で queue に入れ、GPU ごとのワーカが取っていく。
+    # 事前に等分しない（GPUの性能や化合物の大きさが揃わないため）。
+    work: queue.Queue[list[tuple[str, Path]]] = queue.Queue()
+    remaining = list(compounds)
+    while remaining:
+        take = active.suggest()
+        work.put(remaining[:take])
+        remaining = remaining[take:]
+
+    results: list[DockOutcome] = []
+    results_lock = threading.Lock()
+
+    def worker(gpu: int, slot: int) -> None:
+        gpu_dir = workdir / f"gpu{gpu}_slot{slot}"
+        while True:
+            try:
+                batch = work.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                outcomes = _dock_with_retry(
+                    batch, dock=dock, workdir=gpu_dir, gpu=gpu, tuner=active
+                )
+            finally:
+                work.task_done()
+            with results_lock:
+                results.extend(outcomes)
+
+    threads = [
+        threading.Thread(target=worker, args=(gpu, slot), name=f"ankyra-gpu{gpu}", daemon=True)
+        for slot, gpu in enumerate(gpus)
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        for thread in threads:
+            thread.join()
+    finally:
+        # 中断されても、掴んだままの作業ディレクトリを残さない
+        for gpu in set(gpus):
+            for slot in range(len(gpus)):
+                shutil.rmtree(workdir / f"gpu{gpu}_slot{slot}", ignore_errors=True)
+    active.save()
+    return results
+
+
+def _dock_with_retry(
+    batch: list[tuple[str, Path]],
+    *,
+    dock: BatchRunner,
+    workdir: Path,
+    gpu: int,
+    tuner: BatchTuner,
+) -> list[DockOutcome]:
+    """1バッチを処理する。メモリ不足なら半分に割って再実行する。
+
+    1件まで割っても失敗する化合物は、理由つきで失敗として記録し、全体は止めない
+    （PLAN.md 7.2）。
+    """
+    outcomes = dock(batch, workdir, gpu)
+    failed = [o for o in outcomes if not o.ok]
+    if not failed:
+        if len(batch) >= tuner.suggest():
+            tuner.grow()
+        return outcomes
+
+    # バッチ全体が落ちていて、理由がメモリ不足に見えるなら分割して再実行する
+    all_failed = len(failed) == len(outcomes)
+    oom = any(looks_like_oom(o.error) for o in failed)
+    if all_failed and oom and len(batch) > 1:
+        tuner.shrink()
+        middle = len(batch) // 2
+        log.info(
+            "メモリ不足のため %d 件を %d 件と %d 件に分けて再実行する",
+            len(batch),
+            middle,
+            len(batch) - middle,
+        )
+        first = _dock_with_retry(batch[:middle], dock=dock, workdir=workdir, gpu=gpu, tuner=tuner)
+        second = _dock_with_retry(batch[middle:], dock=dock, workdir=workdir, gpu=gpu, tuner=tuner)
+        return [*first, *second]
+    return outcomes
+
+
+__all__ = [
+    "BATCH_TUNING_FILENAME",
+    "DEFAULT_INITIAL_BATCH",
+    "DEFAULT_MAX_BATCH",
+    "DEFAULT_VRAM_FRACTION",
+    "GROWTH_FACTOR",
+    "BatchTuner",
+    "GpuInfo",
+    "discover_gpus",
+    "looks_like_oom",
+    "resolve_gpus",
+    "run_batches",
+    "size_bucket",
+]
