@@ -1,0 +1,300 @@
+"""能動学習の本体（PLAN.md 3.3.7）。**1サイクルの処理順序を変えない。**
+
+```
+1. 化合物の選択（3.3.3）
+2. ドッキング計算（選ばれた化合物）
+3. 計算済み化合物に追加
+4. 外れ値を除いて予測モデルを学習（3.3.5, 3.3.6）
+5. 未計算化合物の予測値・不確実性を更新
+6. 計算済み化合物の予測値・不確実性を更新
+7. 検証用データの予測値を更新
+8. 結果ファイルの出力
+9. モデルの保存
+10. 学習結果の詳細出力
+```
+
+**特に 5→6→7 の順序と、計算済み化合物に対しても毎サイクル予測を上書きする点を変えない。**
+
+手順7は手順6と同じ値を書き直すだけに見える。実際そうである（検証用データは
+`train_test_split` がリストをスライスして作るので、計算済み化合物と**同じ辞書
+オブジェクト**を指している）。観測できる効果は ``model_result`` の統計だけである。
+それでも順序は変えないし、手順7を「何もしていない」として削除してもいけない。
+
+各手順は小さな関数に分け、実行順を記録する。順序の制約を実行時に守らせるため
+（並べ替えても例外は出ないので、テストでしか捕まえられない）。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from ankyra.al import rng
+from ankyra.al.compound import Compound, stack_fingerprints
+from ankyra.al.model import EnsembleSurrogate, split_training_data, training_subset
+from ankyra.al.sampling import ErrorFilter, Partition, n_sample_for_cycle, select
+from ankyra.logging_setup import get_logger
+from ankyra.report import (
+    CHART_TEMPLATE,
+    DOCKED_LIBRARY_TEMPLATE,
+    MODEL_PICKLE_TEMPLATE,
+    MODEL_RESULT_TEMPLATE,
+    PREDICTED_LIST_FILENAME,
+    ChartRow,
+    compute_set_stats,
+    make_chart_row,
+    output_path,
+    write_chart,
+    write_model_result,
+    write_records_csv,
+)
+
+log = get_logger("al.loop")
+
+#: 1サイクルの手順の名前。**この順序が不変条件である。**
+CYCLE_STEPS: tuple[str, ...] = (
+    "1:select",
+    "2:dock",
+    "3:append_docked",
+    "4:filter_and_train",
+    "5:predict_undocked",
+    "6:predict_docked",
+    "7:predict_test",
+    "8:write_results",
+    "9:save_model",
+    "10:write_training_detail",
+)
+
+#: ドッキングを行う関数。化合物を受け、``ID`` から ``Docking`` への対応を返す。
+DockFunction = Callable[[Sequence[Compound]], dict[str, float]]
+
+#: 予測モデルを作る関数。毎サイクル新しく作る（毎サイクル学習し直すため）。
+SurrogateFactory = Callable[[], EnsembleSurrogate]
+
+
+@dataclass
+class Deps:
+    """差し替え口をまとめたもの。**本番経路に ``if テスト中`` を書かないため。**"""
+
+    dock: DockFunction
+    surrogate_factory: SurrogateFactory
+    error_filter: ErrorFilter
+    #: 実行した手順の記録。順序の検査に使う。
+    trace: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ALState:
+    """サイクルをまたいで持ち越す状態。"""
+
+    #: 完了したサイクル番号（開始時は 0）。
+    cycle: int = 0
+    #: 計算済み化合物。**単調に増える。一覧からは消さない。**
+    docked: list[Compound] = field(default_factory=list)
+    #: 未計算化合物（疑似コードの ``base``）。
+    undocked: list[Compound] = field(default_factory=list)
+    #: 検証用データ。毎サイクル作り直す。計算済み化合物と**同じ辞書を指す**。
+    test_set: list[Compound] = field(default_factory=list)
+    #: chart の累積行。
+    chart_rows: list[ChartRow] = field(default_factory=list)
+    #: 初期化合物リストの件数（1サイクル目の件数に効く）。
+    n_initial_library: int = 0
+
+    @property
+    def n_lib_total(self) -> int:
+        return len(self.docked) + len(self.undocked)
+
+
+@dataclass(frozen=True)
+class CycleReport:
+    """1サイクルの結果。"""
+
+    cycle: int
+    partition: Partition
+    n_docked_now: int
+    n_trained_on: int
+    train_stats: Any
+    test_stats: Any
+    outputs: dict[str, str]
+
+
+def run_cycle(
+    state: ALState,
+    deps: Deps,
+    *,
+    cycle: int,
+    sample_num: int,
+    min_score_cutoff: float,
+    max_score_cutoff: float,
+    resultpath: str,
+) -> CycleReport:
+    """1サイクルを回す。**手順の順序を変えない。**"""
+    deps.trace.clear()
+
+    # ---- 1. 化合物の選択 ----------------------------------------------
+    deps.trace.append(CYCLE_STEPS[0])
+    n_sample = n_sample_for_cycle(cycle, sample_num, state.n_initial_library)
+    # 乱数を引くのはここだけ（3.3.3 の rand() 1回）。
+    # 全件を選ぶ分岐では疑似コードが rand() を呼ばないので、こちらも引かない。
+    rand_value = 0.0 if n_sample >= len(state.undocked) else rng.rand_scalar()
+    partition = select(state.undocked, n_sample, rand_value, error_filter=deps.error_filter)
+    if partition.n_dropped:
+        log.info(
+            "エラー化合物を %d 件除いた（選ばれた %d 件のうち）",
+            partition.n_dropped,
+            partition.n_dropped + len(partition.library),
+            extra={"n_dropped": partition.n_dropped},
+        )
+    state.undocked = partition.base
+
+    # ---- 2. ドッキング計算 --------------------------------------------
+    deps.trace.append(CYCLE_STEPS[1])
+    scores = deps.dock(partition.library)
+
+    # ---- 3. 計算済み化合物に追加 --------------------------------------
+    deps.trace.append(CYCLE_STEPS[2])
+    for compound in partition.library:
+        compound["Docking"] = float(scores.get(compound["ID"], float("nan")))
+    state.docked.extend(partition.library)
+
+    # ---- 4. 外れ値を除いて学習 ----------------------------------------
+    deps.trace.append(CYCLE_STEPS[3])
+    evaluated = training_subset(
+        state.docked, min_cutoff=min_score_cutoff, max_cutoff=max_score_cutoff
+    )
+    train_set, test_set = split_training_data(evaluated)
+    state.test_set = test_set
+    surrogate = deps.surrogate_factory()
+    if train_set:
+        import numpy as np
+
+        surrogate.fit(
+            stack_fingerprints(train_set),
+            np.array([c["Docking"] for c in train_set], dtype=np.float64),
+        )
+
+    # ---- 5. 未計算化合物の予測を更新 ----------------------------------
+    deps.trace.append(CYCLE_STEPS[4])
+    _update_predictions(state.undocked, surrogate)
+
+    # ---- 6. 計算済み化合物の予測を更新 --------------------------------
+    deps.trace.append(CYCLE_STEPS[5])
+    _update_predictions(state.docked, surrogate)
+
+    # ---- 7. 検証用データの予測を更新 ----------------------------------
+    # 手順6と同じ値を書き直すだけである（検証用データは計算済み化合物と同じ
+    # 辞書オブジェクトを指す）。観測できる効果は model_result の統計だけだが、
+    # **順序は変えないし、削除してもいけない。**
+    deps.trace.append(CYCLE_STEPS[6])
+    _update_predictions(state.test_set, surrogate)
+
+    # ---- 8. 結果ファイルの出力 ----------------------------------------
+    deps.trace.append(CYCLE_STEPS[7])
+    docked_path = output_path(resultpath, DOCKED_LIBRARY_TEMPLATE, cycle)
+    predicted_path = output_path(resultpath, PREDICTED_LIST_FILENAME)
+    chart_path = output_path(resultpath, CHART_TEMPLATE, cycle)
+    write_records_csv(docked_path, state.docked)
+    write_records_csv(predicted_path, state.undocked)
+    state.chart_rows.append(make_chart_row(state.docked, state.undocked))
+    write_chart(chart_path, state.chart_rows)
+
+    # ---- 9. モデルの保存 ----------------------------------------------
+    deps.trace.append(CYCLE_STEPS[8])
+    model_path = output_path(resultpath, MODEL_PICKLE_TEMPLATE, cycle)
+    surrogate.save(model_path)
+
+    # ---- 10. 学習結果の詳細出力 ---------------------------------------
+    deps.trace.append(CYCLE_STEPS[9])
+    train_stats = compute_set_stats(train_set)
+    test_stats = compute_set_stats(state.test_set)
+    result_path = output_path(resultpath, MODEL_RESULT_TEMPLATE, cycle)
+    write_model_result(result_path, cycle=cycle, train=train_stats, test=test_stats)
+
+    state.cycle = cycle
+    log.info(
+        "サイクル %d 完了: 計算済み %d 件、未計算 %d 件、学習に使った %d 件",
+        cycle,
+        len(state.docked),
+        len(state.undocked),
+        len(train_set),
+        extra={
+            "cycle": cycle,
+            "n_docked": len(state.docked),
+            "n_undocked": len(state.undocked),
+            "n_trained_on": len(train_set),
+        },
+    )
+    return CycleReport(
+        cycle=cycle,
+        partition=partition,
+        n_docked_now=len(partition.library),
+        n_trained_on=len(train_set),
+        train_stats=train_stats,
+        test_stats=test_stats,
+        outputs={
+            "docked_library": docked_path,
+            "predicted_list": predicted_path,
+            "chart": chart_path,
+            "model": model_path,
+            "model_result": result_path,
+        },
+    )
+
+
+def _update_predictions(compounds: list[Compound], surrogate: EnsembleSurrogate) -> None:
+    """予測値と不確実性を書き戻す。
+
+    **同じ辞書オブジェクトを書き換える。** 複製を作ると、手順5→6→7 の
+    予測の伝播が静かに壊れる（何のテストも落ちない）。
+    """
+    if not compounds or not surrogate.models:
+        return
+    mean, spread = surrogate.predict(stack_fingerprints(compounds))
+    if len(mean) != len(compounds):
+        raise AssertionError(f"予測の件数が合わない: {len(mean)} 対 {len(compounds)}")
+    for compound, value, deviation in zip(compounds, mean, spread, strict=True):
+        compound["Predict"] = float(value)
+        compound["Confidence"] = float(deviation)
+
+
+def run_active_learning(
+    state: ALState,
+    deps: Deps,
+    *,
+    sample_num: int,
+    max_iter: int,
+    min_score_cutoff: float,
+    max_score_cutoff: float,
+    resultpath: str,
+) -> list[CycleReport]:
+    """サイクルを ``max_iter`` 回まわす。"""
+    reports: list[CycleReport] = []
+    for cycle in range(state.cycle + 1, max_iter + 1):
+        if not state.undocked:
+            log.info("未計算の化合物が無くなったのでサイクル %d で止める", cycle)
+            break
+        reports.append(
+            run_cycle(
+                state,
+                deps,
+                cycle=cycle,
+                sample_num=sample_num,
+                min_score_cutoff=min_score_cutoff,
+                max_score_cutoff=max_score_cutoff,
+                resultpath=resultpath,
+            )
+        )
+    return reports
+
+
+__all__ = [
+    "CYCLE_STEPS",
+    "ALState",
+    "CycleReport",
+    "Deps",
+    "DockFunction",
+    "SurrogateFactory",
+    "run_active_learning",
+    "run_cycle",
+]
