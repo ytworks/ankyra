@@ -122,6 +122,13 @@ class AlResult(ResultModel):
     """``ankyra al --json`` の出力。"""
 
     engine: str
+    engine_settings: dict[str, Any] | None = Field(
+        description=(
+            "解決後のエンジン設定。`dock` と同じ鍵が入る。"
+            "1件も計算しなかった場合（全件が再開済み、全件が除外された、など）は null。"
+            "`vina` なら `seed_is_auto` で自動シードかどうかが分かる"
+        )
+    )
     n_cycles: int
     n_docked: int = Field(description="計算済みの件数。**失敗も含む**")
     n_scored: int = Field(description="スコアが付いた件数。成功の判断はこちらで行う")

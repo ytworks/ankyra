@@ -510,3 +510,66 @@ def test_al_reports_whether_the_engine_seed_is_automatic(
     assert seed_state("--seed", "17") == (17, False), "0 以外は自動シードではない"
     assert seed_state("--seed", "0") == (0, True), "0 は自動シード"
     assert seed_state() == (None, True), "省略も自動シード"
+
+
+def test_al_result_schema_declares_engine_settings() -> None:
+    """**`al_result` スキーマから `engine_settings` を検証できる。**
+
+    `al --json` は常にこの鍵を出す（計算したならオブジェクト、1件も計算して
+    いなければ `null`）と `docs/cli.md` で約束しているのに、スキーマの
+    `properties` と `required` の両方から抜けていた。スキーマから生成した
+    クライアントが鍵の欠落や型違いを検知できなかった。
+    """
+    from pydantic import ValidationError
+
+    from ankyra.config import get_schema
+    from ankyra.schemas import AlResult
+
+    schema = get_schema("al_result")
+    assert "engine_settings" in schema["properties"]
+    assert "engine_settings" in schema["required"], "常に出る鍵なので必須にする"
+
+    base: dict[str, Any] = {
+        "engine": "vina",
+        "engine_settings": {"engine": "vina", "seed_is_auto": False},
+        "n_cycles": 1,
+        "n_docked": 1,
+        "n_scored": 1,
+        "n_failed": 0,
+        "failed": [],
+        "n_undocked": 0,
+        "n_initial_library": 0,
+        "n_restart": 0,
+        "resumed_from_cycle": None,
+        "cycles": [],
+    }
+    assert AlResult.model_validate(base).engine_settings is not None
+    # 1件も計算しなければ null（これは正しい出力）
+    assert AlResult.model_validate({**base, "engine_settings": None}).engine_settings is None
+    # 鍵の欠落と型違いは検知できる
+    with pytest.raises(ValidationError):
+        AlResult.model_validate({k: v for k, v in base.items() if k != "engine_settings"})
+    with pytest.raises(ValidationError):
+        AlResult.model_validate({**base, "engine_settings": "もじれつ"})
+
+
+def test_engine_is_not_started_when_every_compound_is_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**渡す化合物が無ければエンジンを立てない。**
+
+    前処理や共通骨格で全件落ちると、計算する化合物が無いのにエンジンを作って
+    `engine_settings` に GPU 番号や投入件数が入っていた。実際には一度も
+    計算していないのに「GPU を使った」ように見えるので、呼び出し側が
+    判別できなかった。
+    """
+    monkeypatch.chdir(tmp_path)
+    # 禁止元素だけのリスト（前処理で全件落ちる）
+    library = write_library(tmp_path / "lib.csv", [("A", "[Zn+2]")])
+    code, stdout = run(al_argv(library, tmp_path / "out", sample_num="1", max_iter="1"))
+    payload = json.loads(stdout)
+    assert code == ExitCode.PARTIAL
+    assert payload["n_scored"] == 0
+    assert payload["engine_settings"] is None, (
+        f"エンジンを使っていないのに設定が入っている: {payload['engine_settings']}"
+    )

@@ -346,7 +346,10 @@ ankyra dock ... --libpath retry.csv --resultpath retry_out/
 **`seed_is_auto` が真なら、その実行は再現しない**（`--seed` 省略または `--seed 0`。
 Vina 1.2.7 は `seed == 0` で `auto_seed()` を呼ぶ）。
 
-`ankyra al` も同じ `engine_settings` を出す（1件も計算しなかった場合は `null`）。
+`ankyra al` も同じ `engine_settings` を出す。**1件も計算しなかった場合は `null`** になる
+（全件が再開済みだった場合、および前処理や共通骨格で全件落ちた場合）。
+`null` なら**エンジンを一度も呼んでいない**ので、GPU を使ったかどうかもこれで判別できる。
+スキーマは `ankyra schema al_result` / `ankyra schema dock_result` で取れる。
 
 `--resume` で全件が完了済みだった場合はエンジンを立てないので **`null`** になる。
 鍵は常にあるので、鍵の有無で場合分けする必要はない。

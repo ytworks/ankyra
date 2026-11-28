@@ -212,6 +212,19 @@ def build_dock_function(
             with tempfile.TemporaryDirectory(prefix="ankyra-al-") as work:
                 workdir = Path(work)
                 inputs = _write_ligand_inputs(engine, prepared.prepared, workdir)
+                if not inputs.compounds:
+                    # **エンジンを作らない。** `todo` があっても、前処理や共通骨格で
+                    # 全件落ちると渡す化合物が無くなる。それでもエンジンを作ると
+                    # `engine_settings` に GPU 番号や投入件数が入り、**実際には
+                    # 一度も計算していないのに使ったように見える**。
+                    # 呼び出し側が「GPU を使ったか」を JSON から判別できるように、
+                    # 生成・実行・設定の更新をまとめて飛ばす。
+                    log.info(
+                        "渡す化合物が無いのでエンジンを呼ばない（%d 件すべて落ちた）",
+                        len(todo),
+                        extra={"n_dropped": len(todo)},
+                    )
+                    return {o.compound_id: o.docking_value for o in outcomes}
                 impl = _build_engine(
                     engine,
                     exhaustiveness=n_repeat,
