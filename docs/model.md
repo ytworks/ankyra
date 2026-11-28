@@ -174,19 +174,97 @@ dlopen のエラーになる。
 
 ---
 
-## 5. ADMETUS から**取り入れないもの**
+## 5. ADMETUS と本ツールは**同じ元実装を仕様としている**
 
-ADMETUS は別の目的（ADMET 予測）の道具であり、3.3.6 の不変条件とは違う設定を使う。
-次のものは取り入れない。取り入れると 3.3.6 を変えてしまう。
+当初このファイルには「ADMETUS は別の目的の道具なので、その設定は取り入れない」と
+書いていた。**これは誤りだった。** ADMETUS を読み直して分かったことは次のとおり。
 
-| ADMETUS が設定しているもの | 本ツールでは |
+ADMETUS の `CLAUDE.md` の規則0:
+
+> **The reference implementation is the specification.** `models.py` and the
+> `Carcinogens_Lagunin` notebook define the featurization, the split, the ensemble and the
+> outputs. Anything beyond them is an addition, and an addition has to be asked for and then
+> measured to be worth keeping.
+
+そして `admetus/train/cv.py` の `base_params`:
+
+> The reference sets four things and nothing else::
+>     {'boosting_type': 'gbdt', 'objective': 'binary',
+>      'metric': 'binary_error', 'verbosity': -1}
+> and for regression ``objective: regression`` with ``metric: rmse``.
+
+これは **`PLAN.md` 3.3.6 の4つと完全に一致する。** さらに ADMETUS の `README.md` は
+「The split is the reference implementation's: `train_test_split(test_size=0.2, random_state=0)`」
+と書き、`PROGRESS.md` は出力を「the spread across the fold models, which is the reference's
+`Confidence`」と呼び、`data/splits.py` は `DEFAULT_TEST_FRACTION = 0.2` と
+`DEFAULT_FOLDS = 3` を「the reference implementation's default」としている。
+
+→ **ADMETUS と本ツールは同じ元実装（`models.py`）を仕様としており、違いは
+   フィンガープリント（特徴量）だけである**（オーナーの指摘。上の引用がその裏付け）。
+   したがって ADMETUS は「別の道具」ではなく、**同じ仕様の独立した2つめの読み**として
+   使える。3.3.6 の解釈に迷ったら ADMETUS がどう読んだかを見るのが最も確実である。
+
+### 5.1 ADMETUS が足している「モデルを変えないつまみ」（実測で確認して採用する）
+
+ADMETUS は元実装の4つに、モデルを変えないつまみだけを足している。
+**本当に変えないかを実測した。** Morgan FP に似た疎な 0/1 行列（600行×256列、
+1の割合 0.08、列の相異値数は最大2）で、3.3.6 の4つだけの場合と比較した結果:
+
+| 足したつまみ | 予測が完全一致するか | 最大差 |
+|---|---|---|
+| `max_bin: 2` | **一致** | 0.000 |
+| `deterministic: True` | **一致** | 0.000 |
+| `force_row_wise: True` | **一致** | 0.000 |
+| `seed: 0` | **一致** | 0.000 |
+| `num_threads: 1` | **一致** | 0.000 |
+| 上の全部を同時に | **一致** | 0.000 |
+
+各つまみを足す理由（ADMETUS の記述と、本ツールでの意味）:
+
+| つまみ | 理由 |
 |---|---|
-| `learning_rate`、`scale_pos_weight`、`feature_pre_filter`、`num_threads`、評価指標の切り替え | **params は3.3.6 の4つだけ**（`boosting_type` / `objective` / `metric` / `verbosity`） |
-| `early_stopping(50)` | **`early_stopping(stopping_rounds=100, verbose=True)`**（3.3.6 の指定） |
-| `num_boost_round=1000` を明示 | `train()` の既定（同じ 1000）に任せる |
-| 列の事前刈り込み（`admetus.train.prune`） | **しない**。特徴量は Morgan FP のみ（3.3.2） |
-| 足場（scaffold）で分けた分割 | **しない**。`KFold(n_splits=3)`、shuffle 指定なし（3.3.6） |
-| study を SQLite に保存して再開する | **しない**。能動学習は毎サイクル学習し直す |
+| `max_bin: 2` | 「every column is a 0/1 bit, so two bins hold it without loss, and the default 255 would only cost memory」。Morgan FP は 0/1 なので損失が無く、**メモリだけが減る**。100万件×2048ビットを扱う本ツールでは効く |
+| `deterministic: True`、`force_row_wise: True` | 「buy bitwise reproducibility across thread counts」。スレッド数が違う機械の間でもビット単位で一致させる |
+| `seed` | 元実装は LightGBM に任せているが、コマンドラインが再現性を約束しているので明示する（判断12 の `optuna_seed` と同じ理由） |
+| `num_threads` | 同上。既定は `0`（= 全コア = LightGBM の既定）なので、明示しても挙動は変わらない |
+
+**3.3.6 の「パラメータは次の4つだけ。追加しない、変えない」との関係**:
+上の実測のとおり、これらは**数値を1ビットも変えない**。元実装が決めた4つは4つのまま残し、
+加えるのは「モデルを変えないと測って確かめたつまみ」だけである。これは ADMETUS の規則0
+（「an addition has to be asked for and then measured to be worth keeping」）と同じ扱いである。
+
+### 5.2 本ツールと ADMETUS で違うところ
+
+| 項目 | ADMETUS | 本ツール |
+|---|---|---|
+| 特徴量 | `rdFingerprintGenerator.GetMorganGenerator`、列の事前刈り込みあり | Morgan FP ビットベクトル、半径は `--degrees`、幅は `--nbits`、刈り込み無し（3.3.2） |
+| 目的 | 分類（`binary` / `binary_error`）と回帰の両方 | 回帰のみ（`regression` / `rmse`） |
+| 早期終了 | `early_stopping(50)` | **`early_stopping(stopping_rounds=100, verbose=True)`**（3.3.6 の指定） |
+| `time_budget` | fold ごとに 900 秒 | **渡さない**（§3.5 のとおり再現性が壊れる） |
+| study の保存 | SQLite に保存して再開できる | しない。能動学習は毎サイクル学習し直す |
+| 足場（scaffold）分割 | 試して捨てた（元実装の分割に戻した） | 使わない（3.3.6 の `KFold(3)`） |
+
+### 5.3 `KFold` に渡す行の順序（**落とし穴。実装で必ず守る**）
+
+ADMETUS の `data/splits.py` の記述:
+
+> `KFold` is used without shuffling, as the reference does, because the rows reaching
+> it are already in random order: `train_test_split` shuffles and **returns that
+> order**. That last part is load-bearing. Sorting the indices back into file order
+> leaves `KFold` cutting contiguous blocks of a file that is sorted by label, which
+> is how a validation fold ends up entirely positive.
+
+つまり:
+
+1. `train_test_split(evaluated_lib, test_size=0.2, random_state=0)` は**シャッフルした順序で返す**。
+2. `KFold(n_splits=3)` は `shuffle` 指定なし（3.3.6）なので、渡された順に連続した塊で切る。
+3. したがって **`train_test_split` が返した順序のまま `KFold` に渡さなければならない。**
+   元の行順に並べ直すと、入力ファイルの並び（たとえばスコア順や由来順）がそのまま
+   分割の偏りになる。
+
+ADMETUS ではこれを間違えた結果、held-out の ROC-AUC が 0.5121 まで落ちた事例が
+記録されている。**本ツールでは、並べ直しが起きていないことを検査するテストを置く**
+（段階7）。
 
 ---
 

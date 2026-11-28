@@ -149,8 +149,10 @@
 | 8 | ゴールデンテストは**偽のモデル**で数値を固定。実モデル経路は別テストで検査 | owner の決定。Tuner の探索は版とスレッド数で数値が動くため、実モデルでの数値固定は「同じ環境以外では必ず失敗するテスト」になる |
 | 9 | 並列は標準ライブラリ（`ProcessPoolExecutor`）。`ray` は任意追加依存で `--executor {process,ray}` のみ用意 | 指示書6.1・7.1 |
 | 10 | **乱数は `numpy.random` のグローバル状態のまま**。`--seed` は `numpy.random.seed()` を呼ぶのみ。専用の乱数列に隔離しない | owner の決定。3.3.1/3.3.3 の `numpy.random.rand()` と 3.3.9-3 の「グローバル状態に依存する」に忠実。**【段階1で訂正】私が提示した「引き換えに `--seed` を固定しても再現しない」という代償は実測により存在しないことが判明した。** 3.3.6 の学習経路は numpy も Python の乱数も一切消費しない（状態全体のハッシュで確認）。判断12 と併せれば、仕様どおりグローバル状態を使ったまま 6.2 の「`--seed` 指定時は再現する」を満たす。6.2 への例外は不要。`docs/model.md` §3.2 |
-| 12 | **`train()` に `optuna_seed` を渡す**（3.3.6 に無い引数の追加。params 4つと callbacks 2つは変えない）。シード値は `run_manifest.json` に記録する。`time_budget` は渡さない。`show_progress_bar=False` を渡す | owner の決定。社内の既存実装（`ytworks/admetus`）も `optuna_seed` と `TPESampler(seed=...)` を渡し `sampler_seed` を記録している。渡さないと同じ環境・同じ版・同じデータでも予測値が実行ごとに変わる（実測で最大 0.202 kcal/mol）。`time_budget` を渡すと打ち切り位置が機械の速さで変わり再現性が壊れる（実測で最大差 1.148）。LightGBM の学習自体はスレッド数に依存しないので、コア数の違う機械の間でも一致する。`docs/model.md` §3・§6 |
 | 11 | 並べ替えは**安定ソート**（`sorted`）を使う。`pandas.sort_values` の既定（quicksort、非安定）は使わない | 初期化合物リストは `Predict` が全件 `-3.0`、再開リストも同値が並ぶため**同値は例外でなく常態**。非安定ソートだと同じ入力で選択結果が変わり、3.3.9-2 のゴールデンテストが環境依存で壊れる。3.3.9 が決定性を要求している以上、安定ソート以外に選択肢がない |
+| 12 | **`train()` に `optuna_seed` を渡す**（3.3.6 に無い引数の追加。params 4つと callbacks 2つは変えない）。シード値は `run_manifest.json` に記録する。`time_budget` は渡さない。`show_progress_bar=False` を渡す | owner の決定。社内の既存実装（`ytworks/admetus`）も `optuna_seed` と `TPESampler(seed=...)` を渡し `sampler_seed` を記録している。渡さないと同じ環境・同じ版・同じデータでも予測値が実行ごとに変わる（実測で最大 0.202 kcal/mol）。`time_budget` を渡すと打ち切り位置が機械の速さで変わり再現性が壊れる（実測で最大差 1.148）。LightGBM の学習自体はスレッド数に依存しないので、コア数の違う機械の間でも一致する。`docs/model.md` §3・§6 |
+| 13 | **LightGBM の params は元実装の4つ＋「モデルを変えないと実測で確かめたつまみ」**（`max_bin: 2`、`deterministic: True`、`force_row_wise: True`、`seed`、`num_threads`） | owner の指摘「finger print の違い以外は同じ」により、社内の既存実装（`ytworks/admetus`）と本ツールは**同じ元実装 `models.py` を仕様としている**ことが判明した（ADMETUS の `CLAUDE.md` 規則0「The reference implementation is the specification」、`base_params` の「The reference sets four things and nothing else」が 3.3.6 の4つと一致）。ADMETUS が足しているつまみを Morgan FP に似た 0/1 行列で実測し、**全て単独でも全部同時でも予測がビット単位で完全一致**することを確認した（最大差 0.000）。`max_bin: 2` は 0/1 列では損失が無くメモリだけ減る（100万件×2048ビットで効く）。`deterministic`/`force_row_wise` はスレッド数が違う機械の間でもビット一致させる。`docs/model.md` §5.1 |
+| 14 | **外部コマンドを待つタイムアウトの既定は1時間以上**にする（エンジンの実行、長い前処理）。`--version` のような疎通確認だけは短くてよい | owner の指示。ドッキングや前処理は本番規模では長時間かかるため、短いタイムアウトは正常な計算を殺す。**ただし予測モデルの `time_budget` は別で、これは渡さない**（渡すと打ち切り位置が機械の速さで変わり再現性が壊れる。`docs/model.md` §3.5） |
 
 ---
 
@@ -192,7 +194,8 @@ docker/{Dockerfile,compose.yaml}
 - **選択（3.3.3）**：`al/sampling.py` に疑似コードと1対1で実装。`top_n` の係数 `(0.5 + 0.5*rand())`、`Predict` 昇順・`Confidence` 降順、件数保存の `assert` をそのまま残す。エラー化合物で落ちた分は `base` に戻さず捨て、**除去件数だけログに出す**。
 - **エラー化合物除去（3.3.4）**：読み込み→`AddHs`→3D 埋め込み→MMFF 最大1反復→許容元素 {C,H,O,N,F,P,S,Cl,Br} 判定→例外も除去。
 - **外れ値（3.3.5）**：`min < Docking < max` の**厳密不等号**。学習用データにのみ適用し、計算済み一覧からは消さない。
-- **モデル（3.3.6）**：`train_test_split(evaluated_lib, test_size=0.2, random_state=0)` → 学習側を `KFold(n_splits=3)`（shuffle 指定なし）→ 各 fold を `optuna_integration.lightgbm.train` で学習。params は4つだけ、callbacks は `early_stopping(stopping_rounds=100, verbose=True)` と `log_evaluation(100)` だけ。3モデル保持、平均=`Predict`、標準偏差=`Confidence`、`optuna.logging.disable_default_handler()`、pickle で3モデルのリストを保存。
+- **モデル（3.3.6）**：`train_test_split(evaluated_lib, test_size=0.2, random_state=0)` → 学習側を `KFold(n_splits=3)`（shuffle 指定なし）→ 各 fold を `optuna_integration.lightgbm.train` で学習。params は元実装の4つ＋判断13 のつまみ、callbacks は `early_stopping(stopping_rounds=100, verbose=True)` と `log_evaluation(100)` だけ。3モデル保持、平均=`Predict`、標準偏差=`Confidence`（ddof=0）、`optuna.logging.disable_default_handler()`、pickle で3モデルのリストを保存。`optuna_seed` を渡す（判断12）。
+  - **`KFold` には `train_test_split` が返した順序のまま渡す。元の行順に並べ直してはいけない。** `train_test_split` はシャッフルした順序で返し、`KFold` は shuffle 指定なしで連続した塊に切るため、並べ直すと入力ファイルの並びがそのまま分割の偏りになる。社内の既存実装ではこれを間違えて held-out の ROC-AUC が 0.5121 まで落ちた事例が記録されている。`docs/model.md` §5.3
 - **処理順序（3.3.7）**：1→10 の順序を `al/loop.py` の1関数内に**上から下へ素直に**書く。特に 5→6→7 と、計算済み化合物にも毎サイクル予測を上書きする点。
 - **出力（3.3.8）**：`report.py` に閉じる。`chart_{i}.csv` のヘッダは `q0, q25, q50, q75, q100, coeficient, n_eval, n_remain, n_lib_total` の**リテラル文字列**として書く（pandas の `to_csv` に列名を任せない）。`RMSE` ラベルの値は `mean_squared_error`（平方根を取らない）。正しい RMSE は**別の行として追加するだけ**。`Docking` が NaN の化合物は集計から除く。パス連結は `os.path.join`。
 - **CLI（3.2）**：引数名の表を `cli.py` に**テーブルとして定義**し、スネーク/ケバブ両方を option string に持たせる（`allow_abbrev=False`）。`--eps` は受けて無視。`--sf-name` は `vina` / `unidock2`（`unidock` は別名）のみ、`qvina`/`smina`/`gnina` は終了コード2で明示エラー。
@@ -228,6 +231,7 @@ docker/{Dockerfile,compose.yaml}
 - CSV の列名と順序は 7キーの定義1箇所から導出する。`pd.DataFrame(records)` を素で呼ばない（最初の辞書の挿入順に依存するため）。
 - 偽のスコア関数は組み込み `hash()` を使わない（`PYTHONHASHSEED` でプロセスごとに変わる）。`sha256` を使い、小数桁を丸めて CSV の文字列表現を安定させる。
 - 選択部（3.3.3）は RDKit も乱数も I/O も import しない純粋な関数にし、乱数値は**引数として渡す**。これで照合用実装との総当たり比較が、重い依存の無い環境で高速に回せる。
+- **`KFold` に渡す行の順序が `train_test_split` の返した順序のままであることを検査する**テストを置く（`docs/model.md` §5.3 の落とし穴。並べ直しても例外は出ず、分割が静かに偏るだけなので、テストでしか捕まえられない）。
 
 ### 4.4 仕様の空白と、その埋め方（**計画の承認＝この表の承認**）
 
