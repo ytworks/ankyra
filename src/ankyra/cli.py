@@ -349,6 +349,35 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="実行せず、予定と見積りを出す",
     )
+    dock.add_argument(
+        "--gpus",
+        dest="gpus",
+        default=None,
+        help="使う GPU（all / 0,1 のような番号 / 枚数の数値。既定 all、Uni-Dock2 のみ）",
+    )
+    dock.add_argument(
+        "--batch-size",
+        "--batch_size",
+        dest="batch_size",
+        default=None,
+        help="1回に投入する化合物の件数。auto（既定）か整数（Uni-Dock2 のみ）",
+    )
+    dock.add_argument(
+        "--max-batch-size",
+        "--max_batch_size",
+        dest="max_batch_size",
+        type=int,
+        default=None,
+        help="投入件数の上限（Uni-Dock2 のみ）",
+    )
+    dock.add_argument(
+        "--vram-fraction",
+        "--vram_fraction",
+        dest="vram_fraction",
+        type=float,
+        default=None,
+        help="GPU メモリのうち使ってよい割合（既定 0.9、Uni-Dock2 のみ）",
+    )
     dock.set_defaults(handler=_handle_dock)
 
     return parser
@@ -402,6 +431,27 @@ def _write_doctor_text(report: Any, stdout: IO[str]) -> None:
             stdout.write(f"          → {check.hint}\n")
 
 
+def _batch_size(value: str | None) -> int | None:
+    """``--batch-size`` の ``auto`` と整数を解釈する。``auto`` は自動調整なので None。"""
+    if value is None or value.strip().lower() == "auto":
+        return None
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise UsageError(
+            ErrorCode.INVALID_ARGUMENT,
+            f"--batch-size が読めない: {value!r}",
+            "auto か正の整数を指定すること",
+        ) from exc
+    if parsed < 1:
+        raise UsageError(
+            ErrorCode.INVALID_ARGUMENT,
+            f"--batch-size に 1 以上を指定すること（{parsed} が与えられた）",
+            "auto か正の整数を指定すること",
+        )
+    return parsed
+
+
 def _handle_dock(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
     from ankyra.engines.commands import run_dock
 
@@ -425,6 +475,9 @@ def _handle_dock(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
         use_cache=not bool(args.no_cache),
         cache_dir=args.cache_dir,
         template_sdf=args.template_sdf,
+        gpus=args.gpus,
+        batch_size=_batch_size(args.batch_size),
+        max_batch_size=args.max_batch_size,
         dry_run=bool(args.dry_run),
     )
     _write_result(result, args, stdout)

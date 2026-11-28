@@ -20,7 +20,7 @@ from typing import Any
 
 from ankyra.config import EngineName, normalize_engine
 from ankyra.engines.base import DockOutcome, DockRequest, summarize
-from ankyra.errors import AnkyraError, ErrorCode, ExitCode, UsageError
+from ankyra.errors import ErrorCode, ExitCode, UsageError
 from ankyra.io.box import Box, resolve_box
 from ankyra.io.library import DEFAULT_ID_COLUMN, read_library
 from ankyra.io.results import (
@@ -34,7 +34,11 @@ from ankyra.io.results import (
 from ankyra.logging_setup import get_logger
 from ankyra.prep.cache import PrepCache
 from ankyra.prep.commands import CommandResult
-from ankyra.prep.ligand import remove_error_compounds, write_pdbqt_files, write_sdf
+from ankyra.prep.ligand import (
+    remove_error_compounds,
+    write_pdbqt_files,
+    write_sdf_files,
+)
 from ankyra.prep.receptor import ReceptorFormat, prepare_receptor
 
 log = get_logger("dock")
@@ -67,6 +71,9 @@ def run_dock(
     use_cache: bool = True,
     cache_dir: str | Path | None = None,
     template_sdf: str | Path | None = None,
+    gpus: str | None = None,
+    batch_size: int | None = None,
+    max_batch_size: int | None = None,
     dry_run: bool = False,
 ) -> CommandResult:
     """ドッキングを1回走らせる。"""
@@ -103,13 +110,6 @@ def run_dock(
                 },
             ),
             exit_code=ExitCode.OK,
-        )
-
-    if engine_name != "vina":
-        raise AnkyraError(
-            ErrorCode.UNKNOWN_ENGINE,
-            f"エンジン {engine_name} のドッキングはまだ実装していない",
-            "いまは --engine vina だけが使える",
         )
 
     outdir.mkdir(parents=True, exist_ok=True)
@@ -156,6 +156,10 @@ def run_dock(
                 num_modes=num_modes,
                 workers=workers,
                 cpu_per_worker=cpu_per_worker,
+                gpus=gpus,
+                batch_size=batch_size,
+                max_batch_size=max_batch_size,
+                template_sdf=template_sdf,
             )
             outcomes = engine_impl.dock(request)
             if dump_poses:
@@ -216,10 +220,14 @@ def _write_ligand_inputs(
 ) -> _LigandInputs:
     """エンジンが受け取る形式で配位子を書く。"""
     if LIGAND_FORMAT[engine_name] == "sdf":
-        path = workdir / "ligands.sdf"
-        write_sdf(str(path), ligands)
-        # Uni-Dock2 は1つの SDF に複数分子を入れて渡す
-        return _LigandInputs([(lig.id, path) for lig in ligands], [])
+        # 化合物ごとに1つの SDF にする。Uni-Dock2 の -lb は「1行1 SDF パス」なので、
+        # これなら刻む単位がそのままファイルの並びになり、出力の
+        # source_sdf_file_name で結果を化合物に戻せる。
+        files = write_sdf_files(ligands, workdir / "ligands")
+        return _LigandInputs(
+            [(cid, path) for cid, path in files.paths.items()],
+            [item.to_dict() for item in files.failed],
+        )
     files = write_pdbqt_files(ligands, workdir / "ligands")
     return _LigandInputs(
         [(cid, path) for cid, path in files.paths.items()],
@@ -234,8 +242,29 @@ def _build_engine(
     num_modes: int | None,
     workers: int | None,
     cpu_per_worker: int | None,
+    gpus: str | None = None,
+    batch_size: int | None = None,
+    max_batch_size: int | None = None,
+    template_sdf: str | Path | None = None,
 ) -> Any:
     """エンジンの実体を作る。"""
+    if engine_name == "unidock2":
+        from ankyra.engines.unidock2 import MultiGpuUniDock2Engine, UniDock2Settings
+        from ankyra.parallel.gpu import DEFAULT_MAX_BATCH, resolve_gpus
+
+        settings = UniDock2Settings(
+            exhaustiveness=exhaustiveness if exhaustiveness is not None else 512,
+            num_pose=num_modes if num_modes is not None else 10,
+            template_docking=template_sdf is not None,
+            reference_sdf=str(template_sdf) if template_sdf is not None else None,
+        )
+        return MultiGpuUniDock2Engine(
+            settings=settings,
+            gpus=resolve_gpus(gpus),
+            batch_size=batch_size,
+            max_batch_size=(max_batch_size if max_batch_size is not None else DEFAULT_MAX_BATCH),
+        )
+
     from ankyra.engines.vina import (
         VINA_DEFAULT_EXHAUSTIVENESS,
         VINA_DEFAULT_NUM_MODES,
@@ -243,14 +272,14 @@ def _build_engine(
         VinaSettings,
     )
 
-    settings = VinaSettings(
+    settings_vina = VinaSettings(
         exhaustiveness=(
             exhaustiveness if exhaustiveness is not None else VINA_DEFAULT_EXHAUSTIVENESS
         ),
         num_modes=num_modes if num_modes is not None else VINA_DEFAULT_NUM_MODES,
         cpu_per_worker=cpu_per_worker if cpu_per_worker is not None else 1,
     )
-    return VinaEngine(settings=settings, workers=workers)
+    return VinaEngine(settings=settings_vina, workers=workers)
 
 
 def _keep_poses(outcomes: list[DockOutcome], posedir: Path) -> list[DockOutcome]:
@@ -285,7 +314,10 @@ def _dry_run_payload(
     from ankyra.engines.vina import VINA_DEFAULT_EXHAUSTIVENESS, VinaSettings, build_command
 
     planned: list[list[str]] = []
-    if engine_name == "vina":
+    if engine_name == "unidock2":
+        # 設定は YAML 以外から渡せないので、実行予定のコマンドはこれだけになる
+        planned.append(["unidock2", "docking", "-cf", "<書き出す config.yaml>"])
+    elif engine_name == "vina":
         planned.append(
             build_command(
                 binary="vina",

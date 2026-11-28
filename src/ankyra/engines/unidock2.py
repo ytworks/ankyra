@@ -92,6 +92,7 @@ TAG_INTRA: Final[str] = "vina_intra"
 TAG_INTER: Final[str] = "vina_inter"
 TAG_SOURCE_INDEX: Final[str] = "source_mol_idx"
 TAG_MOLECULE_NAME: Final[str] = "ud2_molecule_name"
+TAG_SOURCE_FILE: Final[str] = "source_sdf_file_name"
 
 
 @dataclass(frozen=True)
@@ -225,17 +226,18 @@ def write_ligand_batch(path: Path, ligands: list[Path]) -> None:
             handle.write(f"{ligand.resolve()}\n")
 
 
-def parse_pose_sdf(path: Path) -> dict[str, list[PoseScore]]:
-    """出力 SDF を読み、``ud2_molecule_name`` の分子名ごとにポーズを集める。
+def parse_pose_sdf(path: Path) -> dict[tuple[str, str], list[PoseScore]]:
+    """出力 SDF を読み、``(入力SDFのパス, 入力SDF内の添字)`` ごとにポーズを集める。
 
     タグは実測で確認した名前を使う（docs/engines.md §2.10）。
-    ``ud2_molecule_name`` は ``MOL_{添字}_unidock2_pose_{番号}`` の形なので、
-    分子の区別には ``source_mol_idx`` を使う。
+    ``ud2_molecule_name`` は ``MOL_{添字}_unidock2_pose_{番号}`` の形で、ポーズ番号を
+    含むので分子の鍵には使えない。``source_sdf_file_name`` と ``source_mol_idx`` の
+    組を鍵にすると、化合物ごとに1ファイルでも1ファイルに複数分子でも一意に決まる。
     """
     if not path.is_file():
         return {}
 
-    poses_by_index: dict[str, list[PoseScore]] = {}
+    poses_by_key: dict[tuple[str, str], list[PoseScore]] = {}
     text = path.read_text(encoding="utf-8", errors="replace")
     for block in text.split("$$$$"):
         if not block.strip():
@@ -243,7 +245,7 @@ def parse_pose_sdf(path: Path) -> dict[str, list[PoseScore]]:
         props = _sdf_properties(block)
         if TAG_SCORE not in props:
             continue
-        index = props.get(TAG_SOURCE_INDEX, "")
+        key = (props.get(TAG_SOURCE_FILE, ""), props.get(TAG_SOURCE_INDEX, "0"))
         try:
             affinity = float(props[TAG_SCORE])
         except ValueError:
@@ -253,8 +255,8 @@ def parse_pose_sdf(path: Path) -> dict[str, list[PoseScore]]:
             inter=_maybe_float(props.get(TAG_INTER)),
             intra=_maybe_float(props.get(TAG_INTRA)),
         )
-        poses_by_index.setdefault(index, []).append(pose)
-    return poses_by_index
+        poses_by_key.setdefault(key, []).append(pose)
+    return poses_by_key
 
 
 def _sdf_properties(block: str) -> dict[str, str]:
@@ -357,10 +359,11 @@ def dock_batch(
             started,
         )
 
-    poses_by_index = parse_pose_sdf(output_sdf)
+    poses_by_key = parse_pose_sdf(output_sdf)
     outcomes: list[DockOutcome] = []
-    for position, (compound_id, _) in enumerate(compounds):
-        poses = poses_by_index.get(str(position), [])
+    for compound_id, ligand_path in compounds:
+        # 化合物ごとに1つの SDF を渡すので、入力SDF内の添字は 0 である
+        poses = poses_by_key.get((str(ligand_path.resolve()), "0"), [])
         if not poses:
             outcomes.append(
                 DockOutcome(
@@ -406,26 +409,57 @@ def _all_failed(
 
 
 @dataclass
-class UniDock2Engine:
-    """Uni-Dock2 エンジン。1GPU で、投入件数を刻んで回す。
+class MultiGpuUniDock2Engine:
+    """Uni-Dock2 エンジン。**GPU の枚数をハードコードしない。**
 
-    複数GPU は :mod:`ankyra.parallel.gpu` が受け持つ（段階5）。
+    1枚でも8枚でも同じ経路を通る（``gpus`` の長さが変わるだけ）。
+    Uni-Dock2 自体は複数GPU に対応していないので（docs/engines.md §2.8）、
+    GPU1枚につき1ワーカを立て、動的なキューで分配する。
+    投入件数は実測で調整し、学習した値をキャッシュする。
     """
 
     settings: UniDock2Settings = field(default_factory=UniDock2Settings)
-    #: 1回の呼び出しに渡す化合物の件数。``None`` なら自動調整に任せる。
+    #: 使う GPU の番号。空なら見つかった全部。
+    gpus: list[int] = field(default_factory=list)
+    #: 1回の呼び出しに渡す化合物の件数。``None`` なら自動調整。
     batch_size: int | None = None
-    gpu_device_id: int = 0
+    max_batch_size: int = 2048
     name: str = "unidock2"
 
     def dock(self, request: DockRequest) -> list[DockOutcome]:
         """依頼された化合物をドッキングし、入力順に結果を返す。"""
-        from ankyra.parallel.gpu import run_batches
+        from ankyra.parallel.gpu import (
+            DEFAULT_INITIAL_BATCH,
+            BatchTuner,
+            discover_gpus,
+            resolve_gpus,
+            run_batches,
+            size_bucket,
+        )
 
         binary = unidock2_binary()
-        outcomes = run_batches(
-            request.compounds,
-            dock=lambda batch, workdir, gpu: dock_batch(
+        gpus = list(self.gpus) if self.gpus else resolve_gpus(None)
+        found = {gpu.index: gpu for gpu in discover_gpus()}
+        first = found.get(gpus[0])
+        tuner = BatchTuner(
+            gpu_name=first.name if first else "unknown",
+            gpu_memory_mib=first.memory_total_mib if first else 0,
+            search_mode=self.settings.search_mode,
+            bucket=size_bucket(None),
+            engine_version=_engine_version(binary),
+            initial=self.batch_size or DEFAULT_INITIAL_BATCH,
+            max_batch_size=self.max_batch_size,
+        )
+        log.info(
+            "Uni-Dock2 で %d 件を GPU %s に投げる（初期の投入件数 %d）",
+            len(request.compounds),
+            gpus,
+            tuner.suggest(),
+            extra={"n_compounds": len(request.compounds), "gpus": gpus},
+        )
+
+        def run(batch: list[tuple[str, Path]], workdir: Path, gpu: int) -> list[DockOutcome]:
+            return dock_batch(
                 batch,
                 receptor=request.receptor,
                 center=request.center,
@@ -436,21 +470,42 @@ class UniDock2Engine:
                 seed=request.seed,
                 keep_poses=request.dump_poses,
                 binary=binary,
-            ),
+            )
+
+        outcomes = run_batches(
+            request.compounds,
+            dock=run,
             workdir=request.workdir,
-            gpus=[self.gpu_device_id],
+            gpus=gpus,
             batch_size=self.batch_size,
+            tuner=tuner,
         )
         return order_by_input([cid for cid, _ in request.compounds], outcomes)
+
+
+def _engine_version(binary: str) -> str:
+    """``unidock2 --version`` の版。読めなければ ``unknown``。"""
+    try:
+        completed = subprocess.run(
+            [binary, "--version"], capture_output=True, text=True, timeout=60, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    for line in reversed(completed.stdout.splitlines()):
+        token = line.strip()
+        if token.startswith("unidock2 "):
+            return token.split()[-1]
+    return "unknown"
 
 
 __all__ = [
     "DEFAULT_BATCH_TIMEOUT_S",
     "TAG_INTRA",
     "TAG_SCORE",
+    "TAG_SOURCE_FILE",
     "TAG_SOURCE_INDEX",
     "UNIDOCK2_CONFIG_SCHEMA",
-    "UniDock2Engine",
+    "MultiGpuUniDock2Engine",
     "UniDock2Settings",
     "build_config",
     "dock_batch",

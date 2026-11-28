@@ -108,8 +108,13 @@ def resolve_gpus(spec: str | None = None) -> list[int]:
     """``--gpus`` の指定を GPU 番号の一覧にする。
 
     - ``all``（既定）: 見つかった全部
-    - ``0,1``: 番号を直接指定
+    - ``0,1``: 番号を直接指定（末尾のカンマも許す。``0,`` で「0番だけ」）
     - ``2``: 枚数の指定（先頭から2枚）
+    - ``0``: **番号 0 として扱う。** 「0枚」という指定は常に無意味なので、
+      裸の ``0`` は枚数ではありえない。``--gpus 0`` と書いた人は
+      ほぼ確実に「GPU 0番」の意味で書いている。
+
+    どう解釈したかは必ずログに出す。曖昧な指定を黙って決めない。
 
     **枚数をハードコードしない。** 1枚でも8枚でも同じ経路を通る。
     """
@@ -123,12 +128,15 @@ def resolve_gpus(spec: str | None = None) -> list[int]:
     indices = [gpu.index for gpu in available]
 
     if spec is None or spec.strip().lower() in ("all", ""):
+        log.info("GPU %s を使う（all）", indices, extra={"gpus": indices})
         return indices
 
     text = spec.strip()
     if "," in text:
         chosen: list[int] = []
         for part in text.split(","):
+            if not part.strip():
+                continue  # 末尾のカンマ（`0,` で「0番だけ」）を許す
             try:
                 value = int(part.strip())
             except ValueError as exc:
@@ -144,6 +152,13 @@ def resolve_gpus(spec: str | None = None) -> list[int]:
                     "`ankyra doctor --json` で見える GPU を確認すること",
                 )
             chosen.append(value)
+        if not chosen:
+            raise UsageError(
+                ErrorCode.INVALID_ARGUMENT,
+                f"--gpus に GPU 番号が含まれていない: {spec!r}",
+                "all、0,1 のような番号、または枚数の数値を指定すること",
+            )
+        log.info("GPU %s を使う（番号の指定として読んだ）", chosen, extra={"gpus": chosen})
         return chosen
 
     try:
@@ -154,13 +169,32 @@ def resolve_gpus(spec: str | None = None) -> list[int]:
             f"--gpus の指定が読めない: {spec!r}",
             "all、0,1 のような番号、または枚数の数値を指定すること",
         ) from exc
-    if count < 1:
+    if count == 0:
+        # 「0枚」は常に無意味なので、番号 0 の指定として読む
+        if 0 not in indices:
+            raise UsageError(
+                ErrorCode.INVALID_ARGUMENT,
+                f"GPU 0 は見つからない（見つかったのは {indices}）",
+                "`ankyra doctor --json` で見える GPU を確認すること",
+            )
+        log.info(
+            "GPU [0] を使う（0 は枚数ではありえないので番号として読んだ）", extra={"gpus": [0]}
+        )
+        return [0]
+    if count < 0:
         raise UsageError(
             ErrorCode.INVALID_ARGUMENT,
-            f"--gpus に 1 以上を指定すること（{count} が与えられた）",
-            "使う GPU の枚数か、all を指定すること",
+            f"--gpus に負の数は指定できない（{count} が与えられた）",
+            "all、0,1 のような番号、または使う枚数を指定すること",
         )
-    return indices[:count]
+    chosen_by_count = indices[:count]
+    log.info(
+        "GPU %s を使う（%d 枚という指定として読んだ）",
+        chosen_by_count,
+        count,
+        extra={"gpus": chosen_by_count, "requested_count": count},
+    )
+    return chosen_by_count
 
 
 def looks_like_oom(message: str | None) -> bool:

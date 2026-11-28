@@ -344,6 +344,43 @@ def write_pdbqt_files(ligands: Iterable[PreparedLigand], outdir: str | Path) -> 
     return LigandFiles(paths=paths, failed=failed)
 
 
+def write_sdf_files(ligands: Iterable[PreparedLigand], outdir: str | Path) -> LigandFiles:
+    """化合物ごとに1つの SDF を書く（Uni-Dock2 の ``-lb`` 用）。
+
+    Uni-Dock2 の ``ligand_batch`` は「1行1 SDF パス」のテキストなので、
+    **化合物ごとにファイルを分けると、刻む単位がそのままファイルの並びになる。**
+    出力 SDF は ``source_sdf_file_name`` に入力ファイルのパスを書き返すので、
+    結果を化合物に戻す対応付けも一意に決まる（docs/engines.md §2.10）。
+    """
+    directory = Path(outdir)
+    directory.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, Path] = {}
+    failed: list[DroppedCompound] = []
+    for ligand in ligands:
+        target = directory / f"{safe_filename(ligand.id)}.sdf"
+        try:
+            write_sdf(str(target), [ligand])
+        except Exception as exc:
+            failed.append(
+                DroppedCompound(
+                    id=ligand.id,
+                    smiles=ligand.smiles,
+                    reason=DropReason.PDBQT_FAILED,
+                    detail=f"SDF を書けなかった: {type(exc).__name__}: {exc}",
+                )
+            )
+            continue
+        paths[ligand.id] = target
+    if failed:
+        log.warning(
+            "SDF を書けなかった化合物が %d 件あった（成功 %d 件）",
+            len(failed),
+            len(paths),
+            extra={"n_failed": len(failed), "n_written": len(paths)},
+        )
+    return LigandFiles(paths=paths, failed=failed)
+
+
 def write_sdf(path: str, ligands: Iterable[PreparedLigand]) -> int:
     """前処理済みの化合物を1つの SDF に書く（Uni-Dock2 の入力形式）。
 
@@ -386,4 +423,5 @@ __all__ = [
     "to_pdbqt",
     "write_pdbqt_files",
     "write_sdf",
+    "write_sdf_files",
 ]

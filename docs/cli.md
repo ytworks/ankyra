@@ -221,7 +221,51 @@ ankyra prep ligands --libpath FILE [--format {pdbqt,sdf}] [--idcol NAME]
 エラー化合物（`PLAN.md` 3.3.4）は理由つきで `failed` に出て、**残りは処理を続ける。**
 1件でも失敗したら終了コードは 3 になる。
 
-### 4.4 `ankyra schema [NAME]`
+### 4.4 `ankyra dock`
+
+```
+ankyra dock --engine {vina,unidock2} --pdb FILE --libpath FILE
+            (--boxfile FILE | --center X Y Z --size DX DY DZ)
+            [--resultpath DIR] [--idcol NAME] [--exhaustiveness N] [--num-modes N]
+            [--workers N] [--cpu-per-worker N]          # Vina
+            [--gpus SPEC] [--batch-size auto|N] [--max-batch-size N]  # Uni-Dock2
+            [--is-dump] [--resume] [--seed N] [--max-failure-rate R] [--dry-run] [--json]
+```
+
+`--engine` は `--sf-name` という名前でも受け付ける（能動学習と同じ引数名）。
+`unidock` は `unidock2` の別名。`qvina` / `smina` / `gnina` は終了コード2で拒否する。
+
+| 引数 | 意味 |
+|---|---|
+| `--exhaustiveness` / `--num-modes` / `--cpu-per-worker` | **独立した引数である。** 既存実装では1つにまとまっていた |
+| `--workers` | 同時に走らせるプロセス数（既定は物理コア数）。Vina のみ |
+| `--gpus` | `all`（既定）/ `0,1` のような番号 / 枚数の数値。Uni-Dock2 のみ |
+| `--batch-size` | `auto`（既定、実測して調整）か整数。Uni-Dock2 のみ |
+| `--is-dump` | ポーズファイルを保存する |
+| `--resume` | 完了済みの化合物を再計算しない |
+
+**`--gpus` の解釈には曖昧さがある**ので、どう読んだかを必ずログに出す。
+
+- `--gpus 0,1` → 0番と1番
+- `--gpus 2` → 先頭から2枚
+- `--gpus 0` → **0番**（「0枚」という指定は常に無意味なので、番号としか読めない）
+- `--gpus 0,` → 0番だけ（末尾のカンマで番号指定であることを明示できる）
+
+Vina はプロセス並列が `--batch` より速いことを実測で確認している
+（`docs/engines.md` §1.5）。スループットは16プロセスで頭打ちになるので、
+メモリが苦しければ `--workers 16` に下げてよい（速さは変わらない）。
+
+出力:
+
+| ファイル | 内容 |
+|---|---|
+| `docking_results.csv` | `ID,SMILES,Docking,mean_score,min_score,max_score,intra,n_poses,pose_path,error` |
+| `progress.jsonl` | 化合物1件ごとの状態。`--resume` が読む。追記のみなので途中で落ちても壊れない |
+| `poses/` | `--is-dump` のときのポーズファイル |
+
+`Docking` 列は最良スコアで、**失敗は空欄**にする（能動学習側で NaN として読む）。
+
+### 4.5 `ankyra schema [NAME]`
 
 設定と出力の JSON Schema を出す。AI エージェントが自己検査に使う。
 
