@@ -1,0 +1,17 @@
+cycle: 4
+[train]
+n: 22
+coeficient: 0.46295910736432794
+R2: -0.009278181170639277
+RMSE: 4.906707441591258
+RMSE_corrected: 2.2151089006166846
+score_min: -10.878
+score_max: -3.427
+[test]
+n: 6
+coeficient: 0.5024455947184785
+R2: -0.10002473041737692
+RMSE: 7.050070841966943
+RMSE_corrected: 2.6551969497509864
+score_min: -10.878
+score_max: -3.427

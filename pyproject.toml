@@ -1,0 +1,132 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+# ============================================================================
+# パッケージ名の定義箇所 ①/②（もう一方は src/ankyra/__init__.py の PROGRAM_NAME）
+# 改名するときはこの2箇所と、src/ankyra/ ディレクトリ名だけを変えればよい。
+# ============================================================================
+[project]
+name = "ankyra"
+version = "0.1.0"
+description = "AIエージェントが直接操作することを前提にしたドッキング自動化ツール"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+classifiers = [
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Operating System :: POSIX :: Linux",
+]
+
+# requires-python の下限 3.10 は Uni-Dock2 の配布が py310 固定であることによる。
+# docs/engines.md §2.1 を参照。
+dependencies = [
+  "numpy>=1.26",
+  "pandas>=2.0",
+  "pyyaml>=6.0",
+  "pydantic>=2.9",
+  "rdkit>=2024.3.1",
+  # 配位子の PDBQT 化の第一選択。Vina は PDBQT しか受け取らない。
+  # ADFRsuite は conda-forge に無いので（docs/engines.md §3）、これを既定の経路にする。
+  "meeko>=0.8",
+  # meeko 0.8.0 は Requires-Dist を1つも宣言していないが、meeko/__init__.py が
+  # gemmi を import するため、入れないと meeko 自体が import できない。
+  # 上流のパッケージ宣言の不備をこちらで補う（docs/engines.md §3 に記録）。
+  "gemmi>=0.6",
+  "scikit-learn>=1.4",
+  "lightgbm>=4.5",
+  "optuna>=5.0",
+  # 3.3.6 の学習方式（LightGBM Tuner）に必要。optuna 本体からは分離されている。
+  "optuna-integration[lightgbm]>=5.0",
+  # doctor の GPU 検査に使う。GPU が無い環境でも import は通る。
+  "nvidia-ml-py>=12.535",
+]
+
+[project.optional-dependencies]
+# 複数ノードで回す場合のみ。必須依存にはしない（PLAN.md 判断9）。
+ray = ["ray>=2.30"]
+
+[project.scripts]
+ankyra = "ankyra.cli:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.0",
+  "pytest-cov>=5.0",
+  "ruff>=0.8",
+  "mypy>=1.13",
+  "pandas-stubs>=2.0",
+  "types-PyYAML>=6.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ankyra"]
+
+# ----------------------------------------------------------------------------
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# 実行環境に無いものを要求するテストは印を付けて分ける（指示書9章）
+markers = [
+  "gpu: GPU を1枚使うテスト",
+  "multigpu: GPU を2枚以上使うテスト",
+  "slow: 実際のモデル学習やエンジン実行を伴う遅いテスト",
+  "legacy_compare: 既存実装の出力CSVと照合するテスト（既定で skip）",
+]
+addopts = "-ra --strict-markers"
+filterwarnings = [
+  # optuna.integration.lightgbm 経由だと FutureWarning が出る。
+  # 本ツールは optuna_integration.lightgbm を直接使うので、出たら設計崩れとして拾う。
+  "error::FutureWarning:ankyra.*",
+]
+
+# ----------------------------------------------------------------------------
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+  "E", "W",    # pycodestyle
+  "F",         # pyflakes
+  "I",         # isort
+  "B",         # flake8-bugbear
+  "UP",        # pyupgrade
+  "SIM",       # flake8-simplify
+  "RUF",       # ruff 固有
+]
+ignore = [
+  "E501",      # 行長は formatter に任せる
+  # RUF001-003 は ASCII に似た Unicode 文字（ホモグリフ）を疑うルール。
+  # 本プロジェクトは文書とメッセージを日本語で書くため、全角の括弧や句読点が
+  # 大量に引っかかる。日本語の約物は意図したものなので無効にする。
+  "RUF001",    # 文字列中のあいまいな Unicode 文字
+  "RUF002",    # docstring 中のあいまいな Unicode 文字
+  "RUF003",    # コメント中のあいまいな Unicode 文字
+]
+
+[tool.ruff.lint.per-file-ignores]
+# 照合用実装は「効率を考えずそのまま書き写しただけ」であることが要件なので、
+# 簡約の提案（SIM）と bugbear を黙らせる。PLAN.md §4.2 テスト1。
+"tests/reference/*" = ["SIM", "B", "E", "W"]
+
+# ----------------------------------------------------------------------------
+[tool.mypy]
+python_version = "3.10"
+files = ["src/ankyra", "tests"]
+strict = true
+warn_unreachable = true
+# 型情報を出していない科学計算ライブラリ
+[[tool.mypy.overrides]]
+module = [
+  "rdkit.*",
+  "lightgbm.*",
+  "optuna.*",
+  "optuna_integration.*",
+  "sklearn.*",
+  "pynvml.*",
+  "meeko.*",
+]
+ignore_missing_imports = true
