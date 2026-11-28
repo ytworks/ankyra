@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -311,7 +312,12 @@ class VinaEngine:
             "workers": self.used_workers if self.used_workers is not None else self.workers,
         }
 
-    def dock(self, request: DockRequest) -> list[DockOutcome]:
+    def dock(
+        self,
+        request: DockRequest,
+        *,
+        on_progress: Callable[[DockOutcome], None] | None = None,
+    ) -> list[DockOutcome]:
         """依頼された化合物をドッキングし、入力順に結果を返す。"""
         from ankyra.parallel.cpu import default_workers, map_unordered
 
@@ -342,7 +348,7 @@ class VinaEngine:
         #   そちらの計算は何もしない）
         requested = self.workers if self.workers is not None else default_workers()
         self.used_workers = max(1, min(requested, len(tasks)))
-        outcomes = map_unordered(dock_one, tasks, workers=self.used_workers)
+        outcomes = map_unordered(dock_one, tasks, workers=self.used_workers, on_result=on_progress)
         return order_by_input([cid for cid, _ in request.compounds], outcomes)
 
 

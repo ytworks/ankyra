@@ -17,10 +17,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 
 @dataclass(frozen=True)
@@ -131,8 +131,23 @@ class DockingEngine(Protocol):
 
     name: str
 
-    def dock(self, request: DockRequest) -> list[DockOutcome]:
-        """依頼された化合物をドッキングし、**入力順に**結果を返す。"""
+    def dock(
+        self,
+        request: DockRequest,
+        *,
+        on_progress: Callable[[DockOutcome], None] | None = None,
+    ) -> list[DockOutcome]:
+        """依頼された化合物をドッキングし、**入力順に**結果を返す。
+
+        ``on_progress`` は結果が1つ確定するたびに呼ぶ（GPU のようにバッチで
+        動くエンジンはバッチ単位で、その分をまとめて呼ぶ）。呼ぶ側が履歴を
+        書き足すために使う。全件の完了を待ってから書くと、終了直前の中断で
+        それまでの完了分が失われる。
+        """
+        ...
+
+    def describe(self) -> dict[str, Any]:
+        """解決後の設定。``--json`` の出力に載せる。"""
         ...
 
 

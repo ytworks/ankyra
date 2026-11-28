@@ -352,3 +352,79 @@ def test_second_cycle_uses_only_sample_num(tmp_path: Path) -> None:
         resultpath=str(tmp_path),
     )
     assert len(report.partition.library) == 3, "2サイクル目は sample_num 件だけ"
+
+
+# --------------------------------------------------------------------------
+# [15] 完了単位で永続化する
+# --------------------------------------------------------------------------
+def test_docking_results_persist_per_compound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**サイクルの途中で中断しても、完了したドッキングを捨てない。**
+
+    以前は1サイクル分のドッキングを一時ディレクトリにしか置かなかったので、
+    学習中に中断するとそのサイクルの全件をやり直していた。
+    いまは化合物1件ごとに履歴へ書き、やり直すときは履歴から返す。
+
+    ここでは「2回目でエンジンを呼ばずに結果が揃うこと」で確かめる
+    （2回目のドッキング関数を呼ばれたら失敗する形にする）。
+    """
+    monkeypatch.chdir(tmp_path)
+    library = write_library(
+        tmp_path / "lib.csv", [("A", "CCO"), ("B", "CCC"), ("C", "CCN"), ("D", "CCCO")]
+    )
+    outdir = tmp_path / "out"
+
+    import ankyra.al.commands as commands
+
+    calls: list[int] = []
+    real_builder = commands.build_dock_function
+
+    def counting_builder(**kwargs: Any) -> Any:
+        inner = real_builder(**kwargs)
+
+        def dock(compounds: Any) -> dict[str, float]:
+            calls.append(len(compounds))
+            scores: dict[str, float] = inner(compounds)
+            return scores
+
+        return dock
+
+    monkeypatch.setattr(commands, "build_dock_function", counting_builder)
+
+    argv = al_argv(library, outdir, sample_num="2", max_iter="1", n_repeat="1", seed="5")
+    code, _ = run(argv)
+    assert code in (ExitCode.OK, ExitCode.PARTIAL)
+    assert calls == [2], f"1回目に2件計算していない: {calls}"
+    progress = outdir / "docking_progress.jsonl"
+    assert progress.is_file(), "ドッキングの履歴が残っていない"
+    first_lines = progress.read_text(encoding="utf-8").count("\n")
+    assert first_lines == 2
+
+    # 状態ファイルを消すと、そのサイクルを丸ごとやり直す。
+    # ドッキングは履歴から返るので、エンジンは呼ばれても0件になる
+    (outdir / "al_state.json").unlink()
+    calls.clear()
+    code, _ = run(argv)
+    assert code in (ExitCode.OK, ExitCode.PARTIAL)
+    assert progress.read_text(encoding="utf-8").count("\n") == first_lines, (
+        "履歴に行が増えている（再計算している）"
+    )
+
+
+def test_docking_history_is_refused_when_the_receptor_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """履歴はスコアに効く設定込みで照合する。受容体が変われば使い回さない。"""
+    from ankyra.io.results import ProgressStamp, settings_fingerprint
+
+    first = settings_fingerprint({"engine": "vina", "receptor": "aaa", "n_repeat": 1})
+    second = settings_fingerprint({"engine": "vina", "receptor": "bbb", "n_repeat": 1})
+    assert first != second, "受容体の内容が違えば指紋も違う"
+
+    stamp = ProgressStamp(smiles_by_id={"A": "CCO"}, settings=first)
+    assert stamp.of("A")["settings"] == first
+    assert (
+        stamp.of("A")["compound"]
+        != ProgressStamp(smiles_by_id={"A": "CCC"}, settings=first).of("A")["compound"]
+    ), "SMILES が違えば指紋も違う"

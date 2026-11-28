@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from ankyra.al.checkpoint import load_state, save_state
 from ankyra.al.compound import Compound
@@ -42,6 +42,9 @@ from ankyra.prep.commands import CommandResult
 from ankyra.report import LOG_FILENAME, output_path, stats_to_dict
 
 log = get_logger("al")
+
+#: 能動学習のドッキング結果の履歴。サイクルの途中で中断しても使える。
+AL_DOCKING_PROGRESS: Final = "docking_progress.jsonl"
 
 
 def _content_key(path: str | Path | None) -> str | None:
@@ -88,6 +91,7 @@ def build_dock_function(
     idcol: str,
     seed: int | None,
     is_dump: bool,
+    smiles_by_id: dict[str, str],
     template_sdf: str | None = None,
 ) -> Any:
     """ドッキングを行う関数を作る。
@@ -96,47 +100,97 @@ def build_dock_function(
     """
     import tempfile
 
-    from ankyra.engines.base import DockRequest
+    from ankyra.engines.base import DockOutcome, DockRequest
     from ankyra.engines.commands import RECEPTOR_FORMAT, _build_engine, _write_ligand_inputs
-    from ankyra.prep.cache import PrepCache
+    from ankyra.io.results import (
+        ProgressStamp,
+        append_progress,
+        load_progress,
+        settings_fingerprint,
+    )
+    from ankyra.prep.cache import PrepCache, file_sha256
     from ankyra.prep.ligand import remove_error_compounds
     from ankyra.prep.receptor import prepare_receptor
 
     box = resolve_box(center=center, size=size, boxfile=boxfile)
     receptor = prepare_receptor(pdb, fmt=RECEPTOR_FORMAT[engine], cache=PrepCache(kind="receptor"))
 
+    # 化合物1件ごとのドッキング結果を残す。**サイクルの途中で中断しても、
+    # 次回そのサイクルをやり直すときに完了分を再計算しない。**
+    # 以前は一時ディレクトリにしか置かなかったので、学習中に中断すると
+    # そのサイクルの全件をやり直していた。
+    progress_path = Path(resultpath) / AL_DOCKING_PROGRESS
+    score_settings = settings_fingerprint(
+        {
+            "engine": engine,
+            "receptor": file_sha256(receptor.path),
+            "center": list(box.center),
+            "size": list(box.size),
+            "n_repeat": n_repeat,
+            "seed": seed,
+            "template_sdf": (file_sha256(template_sdf) if template_sdf is not None else None),
+        }
+    )
+
+    # **履歴の照合には全化合物の対応表を使う。** そのサイクル分だけを渡すと、
+    # 前のサイクルで書いた行の ID が表に無く、照合が「別の化合物」と判定して
+    # 再開を拒否してしまう（履歴は実行をまたいで積み上がる）。
+    stamp = ProgressStamp(smiles_by_id=dict(smiles_by_id), settings=score_settings)
+
     def dock(compounds: Any) -> dict[str, float]:
         if not compounds:
             return {}
-        prepared = remove_error_compounds(
-            [(item["ID"], item["SMILES"]) for item in compounds], embed_seed=seed
-        )
-        with tempfile.TemporaryDirectory(prefix="ankyra-al-") as work:
-            workdir = Path(work)
-            inputs = _write_ligand_inputs(engine, prepared.prepared, workdir)
-            impl = _build_engine(
-                engine,
-                exhaustiveness=n_repeat,
-                num_modes=None,
-                workers=None,
-                cpu_per_worker=None,
-                template_sdf=template_sdf,
+        wanted = {str(item["ID"]) for item in compounds}
+        completed = load_progress(progress_path, stamp=stamp)
+        done = {cid: completed[cid] for cid in wanted if cid in completed}
+        if done:
+            log.info(
+                "完了済みのドッキング %d 件を履歴から使う（残り %d 件）",
+                len(done),
+                len(wanted) - len(done),
+                extra={"n_reused": len(done), "n_remaining": len(wanted) - len(done)},
             )
-            outcomes = impl.dock(
-                DockRequest(
-                    compounds=inputs.compounds,
-                    receptor=receptor.path,
-                    center=box.center,
-                    size=box.size,
-                    workdir=workdir,
-                    dump_poses=is_dump,
-                    seed=seed,
-                )
-            )
-            if is_dump:
-                from ankyra.engines.commands import _keep_poses
+        todo = [item for item in compounds if str(item["ID"]) not in done]
+        outcomes: list[DockOutcome] = list(done.values())
 
-                outcomes = _keep_poses(outcomes, Path(resultpath) / "poses")
+        if todo:
+            prepared = remove_error_compounds(
+                [(item["ID"], item["SMILES"]) for item in todo], embed_seed=seed
+            )
+            with tempfile.TemporaryDirectory(prefix="ankyra-al-") as work:
+                workdir = Path(work)
+                inputs = _write_ligand_inputs(engine, prepared.prepared, workdir)
+                impl = _build_engine(
+                    engine,
+                    exhaustiveness=n_repeat,
+                    num_modes=None,
+                    workers=None,
+                    cpu_per_worker=None,
+                    template_sdf=template_sdf,
+                    compound_ids=[compound_id for compound_id, _ in inputs.compounds],
+                )
+
+                def record(outcome: DockOutcome) -> None:
+                    append_progress(progress_path, [outcome], stamp=stamp)
+
+                fresh = impl.dock(
+                    DockRequest(
+                        compounds=inputs.compounds,
+                        receptor=receptor.path,
+                        center=box.center,
+                        size=box.size,
+                        workdir=workdir,
+                        dump_poses=is_dump,
+                        seed=seed,
+                    ),
+                    on_progress=record,
+                )
+                if is_dump:
+                    from ankyra.engines.commands import _keep_poses
+
+                    fresh = _keep_poses(fresh, Path(resultpath) / "poses")
+                    append_progress(progress_path, fresh, stamp=stamp)
+            outcomes.extend(fresh)
         return {o.compound_id: o.docking_value for o in outcomes}
 
     return dock
@@ -319,6 +373,10 @@ def run_al(
         seed=seed,
         is_dump=is_dump,
         template_sdf=template_sdf,
+        # 履歴の照合用。計算済みも未計算も含めた全化合物
+        smiles_by_id={
+            str(item["ID"]): str(item["SMILES"]) for item in [*state.docked, *state.undocked]
+        },
     )
 
     def surrogate_factory() -> EnsembleSurrogate:

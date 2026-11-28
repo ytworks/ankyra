@@ -22,7 +22,7 @@ import os
 import shutil
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -492,8 +492,17 @@ class MultiGpuUniDock2Engine:
             "max_batch_size": self.max_batch_size,
         }
 
-    def dock(self, request: DockRequest) -> list[DockOutcome]:
-        """依頼された化合物をドッキングし、入力順に結果を返す。"""
+    def dock(
+        self,
+        request: DockRequest,
+        *,
+        on_progress: Callable[[DockOutcome], None] | None = None,
+    ) -> list[DockOutcome]:
+        """依頼された化合物をドッキングし、入力順に結果を返す。
+
+        ``on_progress`` は**1バッチ終わるたび**にその分だけ呼ばれる
+        （Uni-Dock2 の呼び出し単位がバッチなので、それより細かくはできない）。
+        """
         from ankyra.parallel.gpu import (
             DEFAULT_INITIAL_BATCH,
             BatchTuner,
@@ -547,6 +556,7 @@ class MultiGpuUniDock2Engine:
             gpus=gpus,
             batch_size=self.batch_size,
             tuner=tuner,
+            on_progress=on_progress,
         )
         return order_by_input([cid for cid, _ in request.compounds], outcomes)
 

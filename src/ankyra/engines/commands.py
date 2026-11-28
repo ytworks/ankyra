@@ -230,12 +230,21 @@ def run_dock(
                 core_atom_mapping=core_atom_mapping,
                 compound_ids=[compound_id for compound_id, _ in ligand_files.compounds],
             )
-            outcomes = engine_impl.dock(request)
+
+            # **1件（GPU ならバッチ）終わるたびに履歴へ書く。** 全件の完了を
+            # 待ってから書くと、終了直前に中断したときにそれまでの完了分が
+            # 次回の `--resume` で再計算される。追記だけなので壊れない。
+            def record(outcome: DockOutcome) -> None:
+                append_progress(progress_path, [outcome], stamp=stamp)
+
+            outcomes = engine_impl.dock(request, on_progress=record)
             # dock() のあとに取る。GPU の番号やワーカ数は走ってから確定する
             engine_settings = engine_impl.describe()
             if dump_poses:
                 outcomes = _keep_poses(outcomes, outdir / "poses")
-        append_progress(progress_path, outcomes, stamp=stamp)
+                # ポーズの保存先が変わったので、その分だけ書き直す
+                # （同じ ID の後の行が前の行を上書きする）
+                append_progress(progress_path, outcomes, stamp=stamp)
 
     # 入力順に並べ直して書く（完了済みと今回の結果を合わせる）
     by_id = {o.compound_id: o for o in [*already_done, *outcomes]}

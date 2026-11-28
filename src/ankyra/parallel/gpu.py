@@ -394,6 +394,7 @@ def run_batches(
     gpus: Sequence[int],
     batch_size: int | None = None,
     tuner: BatchTuner | None = None,
+    on_progress: Callable[[DockOutcome], None] | None = None,
 ) -> list[DockOutcome]:
     """化合物を刻んで GPU に投げる。複数GPU なら動的なキューで分配する。
 
@@ -445,6 +446,12 @@ def run_batches(
             outcomes = _relocate_poses(outcomes, poses_dir)
             with results_lock:
                 results.extend(outcomes)
+                # **このバッチの分を、全件の完了を待たずに知らせる。**
+                # 鍵を握ったまま呼ぶのは、履歴に書く順序を乱さないため
+                # （書き出しは追記だけなので短い）
+                if on_progress is not None:
+                    for outcome in outcomes:
+                        on_progress(outcome)
 
     threads = [
         threading.Thread(target=worker, args=(gpu, slot), name=f"ankyra-gpu{gpu}", daemon=True)

@@ -107,6 +107,7 @@ def map_unordered(
     tasks: Sequence[tuple[Any, ...]],
     *,
     workers: int | None = None,
+    on_result: Callable[[ResultT], None] | None = None,
 ) -> list[ResultT]:
     """``tasks`` を並列に処理し、**終わった順に**集めて返す。
 
@@ -116,6 +117,10 @@ def map_unordered(
     返す順序は完了順なので、**呼ぶ側が入力順に並べ直すこと**
     （`ankyra.engines.base.order_by_input`）。順序を保証しないのは、
     動的な分配の利点をそのまま活かすためである。
+
+    ``on_result`` を渡すと、**1件終わるたびに**呼ばれる。全件の完了を待たずに
+    履歴へ書き出すために使う（終了直前に中断しても、それまでの完了分が
+    次回の ``--resume`` で再計算されないようにする）。
     """
     if not tasks:
         return []
@@ -123,9 +128,14 @@ def map_unordered(
     count = workers if workers is not None else default_workers()
     count = max(1, min(count, len(tasks)))
 
+    def record(value: ResultT) -> ResultT:
+        if on_result is not None:
+            on_result(value)
+        return value
+
     if count == 1:
         # 1件ずつなら、プロセスを起こす費用のほうが高い
-        return [_call(function, task) for task in tasks]
+        return [record(_call(function, task)) for task in tasks]
 
     log.debug(
         "プロセス並列で %d 件を %d ワーカで処理する",
@@ -141,7 +151,7 @@ def map_unordered(
         while pending:
             done, pending = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:
-                results.append(future.result())
+                results.append(record(future.result()))
     return results
 
 
