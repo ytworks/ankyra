@@ -28,7 +28,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from ankyra.engines.base import DockOutcome, DockRequest, PoseScore, order_by_input
 from ankyra.errors import EnvironmentNotReady, ErrorCode
@@ -298,10 +298,22 @@ class VinaEngine:
     #: ワーカ数。``None`` なら使えるCPU数から決める。
     workers: int | None = None
     name: str = "vina"
+    #: 実際に立てたワーカ数。``dock()`` が記録する。
+    used_workers: int | None = None
+
+    def describe(self) -> dict[str, Any]:
+        """解決後の設定。``--json`` の出力に載せる。"""
+        return {
+            "engine": self.name,
+            "exhaustiveness": self.settings.exhaustiveness,
+            "num_modes": self.settings.num_modes,
+            "cpu_per_worker": self.settings.cpu_per_worker,
+            "workers": self.used_workers if self.used_workers is not None else self.workers,
+        }
 
     def dock(self, request: DockRequest) -> list[DockOutcome]:
         """依頼された化合物をドッキングし、入力順に結果を返す。"""
-        from ankyra.parallel.cpu import map_unordered
+        from ankyra.parallel.cpu import default_workers, map_unordered
 
         # エンジンが無い場合はここで止める。化合物ごとの失敗として件数ぶん
         # 並べるのではなく、実行環境の不足（終了コード4）として返す。
@@ -324,7 +336,13 @@ class VinaEngine:
             )
             for compound_id, ligand in request.compounds
         ]
-        outcomes = map_unordered(dock_one, tasks, workers=self.workers)
+        # ワーカ数をここで確定させてから渡す。`map_unordered` に任せると
+        # 実際に何並列で走ったのかを出力の JSON に載せられない。
+        # （同じ式を `map_unordered` 側も持っているが、確定済みの値を渡すので
+        #   そちらの計算は何もしない）
+        requested = self.workers if self.workers is not None else default_workers()
+        self.used_workers = max(1, min(requested, len(tasks)))
+        outcomes = map_unordered(dock_one, tasks, workers=self.used_workers)
         return order_by_input([cid for cid, _ in request.compounds], outcomes)
 
 

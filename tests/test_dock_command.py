@@ -361,3 +361,94 @@ def test_without_is_dump_no_poses_are_kept(tmp_path: Path, monkeypatch: pytest.M
         ]
     )
     assert not (outdir / "poses").exists()
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not can_dock, reason="vina か Meeko が無い")
+def test_resolved_engine_settings_are_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**解決後のエンジン設定を出力の JSON に載せる。**
+
+    AI エージェントは標準出力の JSON しか読まない（ログは標準エラー出力に出る）。
+    「何並列で走ったのか」「どの GPU を使ったのか」を知る手段がこれしかないので、
+    実際に走った値を載せる。
+    """
+    monkeypatch.chdir(tmp_path)
+    outdir = tmp_path / "out"
+    code, stdout = run(
+        [
+            "dock",
+            "--engine",
+            "vina",
+            "--pdb",
+            str(RECEPTOR),
+            "--libpath",
+            str(small_library(tmp_path, 2)),
+            "--boxfile",
+            str(BOXFILE),
+            "--resultpath",
+            str(outdir),
+            "--exhaustiveness",
+            "1",
+            "--workers",
+            "2",
+            "--json",
+        ]
+    )
+    assert code == ExitCode.OK, stdout
+    settings = json.loads(stdout)["engine_settings"]
+    assert settings["engine"] == "vina"
+    assert settings["exhaustiveness"] == 1, "指定した値がそのまま出る"
+    assert settings["workers"] == 2, "実際に立てたワーカ数が出る"
+    assert settings["cpu_per_worker"] == 1, "既定は1化合物1プロセスで --cpu 1"
+
+
+def test_engine_settings_is_null_when_nothing_was_docked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """全件が再開で済んだときはエンジンを立てないので null になる。
+
+    鍵は常にあり、値が無いことだけを表す（鍵の有無で場合分けさせない）。
+    """
+    monkeypatch.chdir(tmp_path)
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+    library = small_library(tmp_path, 1)
+    # 1件だけの化合物リストに対して、その1件を完了済みとして記録しておく。
+    # 記録の形は append_progress が書くものに合わせる
+    import csv
+
+    from ankyra.engines.base import DockOutcome
+    from ankyra.io.results import append_progress
+
+    with library.open(encoding="utf-8") as handle:
+        compound_id = next(csv.DictReader(handle))["ID"]
+    append_progress(
+        outdir / "progress.jsonl",
+        [DockOutcome(compound_id=compound_id, score=-5.0, intra=-1.0, elapsed_s=0.1)],
+    )
+
+    code, stdout = run(
+        [
+            "dock",
+            "--engine",
+            "vina",
+            "--pdb",
+            str(RECEPTOR),
+            "--libpath",
+            str(library),
+            "--boxfile",
+            str(BOXFILE),
+            "--resultpath",
+            str(outdir),
+            "--resume",
+            "--json",
+        ]
+    )
+    assert code == ExitCode.OK, stdout
+    payload = json.loads(stdout)
+    assert payload["n_resumed"] == 1, "完了済みとして読めていない"
+    assert payload["engine_settings"] is None, (
+        f"エンジンを立てていないのに設定が入っている: {payload['engine_settings']}"
+    )

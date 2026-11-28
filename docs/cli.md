@@ -251,6 +251,7 @@ ankyra dock --engine {vina,unidock2} --pdb FILE --libpath FILE
 | `--resume` | 完了済みの化合物を再計算しない |
 
 **`--gpus` の解釈には曖昧さがある**ので、どう読んだかを必ずログに出す。
+加えて、**解決後の値は出力の JSON の `engine_settings` に入る**（下記）。
 
 - `--gpus 0,1` → 0番と1番
 - `--gpus 2` → 先頭から2枚
@@ -279,6 +280,20 @@ Vina はプロセス並列が `--batch` より速いことを実測で確認し�
 | `poses/` | `--is-dump` のときのポーズファイル |
 
 `Docking` 列は最良スコアで、**失敗は空欄**にする（能動学習側で NaN として読む）。
+
+#### `engine_settings`（解決後のエンジン設定）
+
+`--json` の出力に `engine_settings` が入る。**ログは標準エラー出力に出るので、
+標準出力の JSON しか読まない呼び出し側にとって、実際に何がどう走ったかを知る
+手段はこれだけである。**
+
+| エンジン | 入る鍵 |
+|---|---|
+| `vina` | `engine` `exhaustiveness` `num_modes` `cpu_per_worker` `workers`（**実際に立てたプロセス数**） |
+| `unidock2` | `engine` `exhaustiveness` `num_pose` `search_mode` `template_docking` `gpus`（**実際に使った番号**） `batch_size` `initial_batch_size` `max_batch_size` |
+
+`--resume` で全件が完了済みだった場合はエンジンを立てないので **`null`** になる。
+鍵は常にあるので、鍵の有無で場合分けする必要はない。
 
 ### 4.5 `ankyra al`
 

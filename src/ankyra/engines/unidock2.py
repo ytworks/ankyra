@@ -435,6 +435,29 @@ class MultiGpuUniDock2Engine:
     batch_size: int | None = None
     max_batch_size: int = 2048
     name: str = "unidock2"
+    #: 実際に使った GPU の番号。``dock()`` が記録する。`--gpus` の解釈結果を
+    #: 出力の JSON に載せるために持つ（`all` や件数指定を解決した後の値）。
+    used_gpus: list[int] = field(default_factory=list)
+    #: 実際に投げた初期の投入件数。自動調整の学習結果が入る。
+    used_initial_batch: int | None = None
+
+    def describe(self) -> dict[str, Any]:
+        """解決後の設定。``--json`` の出力に載せる。
+
+        AI エージェントが「本当に2枚使ったのか」「投入件数はいくつだったのか」を
+        あとから知る手段がこれしかない（ログは標準エラー出力に出る）。
+        """
+        return {
+            "engine": self.name,
+            "exhaustiveness": self.settings.exhaustiveness,
+            "num_pose": self.settings.num_pose,
+            "search_mode": self.settings.search_mode,
+            "template_docking": self.settings.template_docking,
+            "gpus": list(self.used_gpus),
+            "batch_size": self.batch_size,
+            "initial_batch_size": self.used_initial_batch,
+            "max_batch_size": self.max_batch_size,
+        }
 
     def dock(self, request: DockRequest) -> list[DockOutcome]:
         """依頼された化合物をドッキングし、入力順に結果を返す。"""
@@ -460,6 +483,8 @@ class MultiGpuUniDock2Engine:
             initial=self.batch_size or DEFAULT_INITIAL_BATCH,
             max_batch_size=self.max_batch_size,
         )
+        self.used_gpus = list(gpus)
+        self.used_initial_batch = tuner.suggest()
         log.info(
             "Uni-Dock2 で %d 件を GPU %s に投げる（初期の投入件数 %d）",
             len(request.compounds),

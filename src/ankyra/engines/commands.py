@@ -171,6 +171,9 @@ def run_dock(
 
     to_dock = [lig for lig in prepared.prepared if lig.id in set(remaining_ids)]
     outcomes: list[DockOutcome] = []
+    # 解決後のエンジン設定。実際にドッキングした場合だけ入る（再開で全件が
+    # 済んでいればエンジンを立てないので null）。
+    engine_settings: dict[str, Any] | None = None
     if to_dock:
         with tempfile.TemporaryDirectory(prefix="ankyra-dock-") as work:
             workdir = Path(work)
@@ -198,6 +201,8 @@ def run_dock(
                 core_atom_mapping=core_atom_mapping,
             )
             outcomes = engine_impl.dock(request)
+            # dock() のあとに取る。GPU の番号やワーカ数は走ってから確定する
+            engine_settings = engine_impl.describe()
             if dump_poses:
                 outcomes = _keep_poses(outcomes, outdir / "poses")
         append_progress(progress_path, outcomes)
@@ -220,6 +225,7 @@ def run_dock(
     n_failed = len(failures)
     payload: dict[str, Any] = {
         "engine": engine_name,
+        "engine_settings": engine_settings,
         "reference": reference_info,
         "receptor": receptor.to_dict(),
         "box": box.to_dict(),
