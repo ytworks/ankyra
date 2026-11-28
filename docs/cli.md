@@ -277,7 +277,77 @@ Vina はプロセス並列が `--batch` より速いことを実測で確認し�
 
 `Docking` 列は最良スコアで、**失敗は空欄**にする（能動学習側で NaN として読む）。
 
-### 4.5 `ankyra schema [NAME]`
+### 4.5 `ankyra al`
+
+能動学習。**引数名は既存実装 `activeLearning()` のものをそのまま使う**（`PLAN.md` 3.2）。
+スネークケース（`--sample_num`）とケバブケース（`--sample-num`）の両方を受け付ける。
+
+```
+ankyra al --libpath FILE --pdb FILE
+          (--boxfile FILE | --center X Y Z --size DX DY DZ)
+          [--initial-libpath FILE] [--restart-path FILE|Skip]
+          [--n-repeat N] [--sample-num N] [--max-iter N]
+          [--max-score-cutoff F] [--min-score-cutoff F]
+          [--degrees N] [--nbits N] [--idcol NAME] [--resultpath DIR]
+          [--sf-name {vina,unidock2}] [--is-dump] [--debug] [--eps F]
+          [--template-sdf FILE] [--seed N] [--dry-run] [--json]
+```
+
+| 引数 | 既定 | 意味 |
+|---|---|---|
+| `--libpath` | （必須） | 化合物リストCSV |
+| `--pdb` | （必須） | 受容体PDB |
+| `--initial-libpath` | なし | 初期化合物リスト。**1サイクル目に必ずドッキングする** |
+| `--restart-path` | `Skip` | 既にドッキング済みのCSV。`Skip` で無効 |
+| `--n-repeat` | 8 | ドッキングの反復回数。**Vina の `--exhaustiveness` に対応する** |
+| `--sample-num` | 100 | 1サイクルあたりのドッキング化合物数 |
+| `--max-iter` | 10 | 最大サイクル数 |
+| `--max-score-cutoff` / `--min-score-cutoff` | 0.0 / -20.0 | 学習に使うスコアの範囲（両端を含めない） |
+| `--degrees` / `--nbits` | 2 / 2048 | フィンガープリントの半径とビット幅 |
+| `--sf-name` | `vina` | エンジン名。`unidock` は `unidock2` の別名 |
+| `--is-dump` | 偽 | ポーズファイルを保存する |
+| `--eps` | — | **廃止済み。受け付けるが無視する** |
+
+**`--n-repeat` と `--exhaustiveness` の対応**: 既存実装では `exhaustiveness` と
+`--cpu` と `num_modes` が1つの引数（`n_repeat`）に連動していた。新実装では3つを
+独立させたうえで、能動学習から呼ぶときは `--n-repeat` を `--exhaustiveness` に
+対応させる（従来と同じ値になる）。`--cpu` と `num_modes` は連動させない。
+
+#### 出力（`PLAN.md` 3.3.8。ファイル名と列構成を変えない）
+
+| ファイル | 内容 |
+|---|---|
+| `docked_library_iter_{i}.csv` | 計算済み化合物の一覧（`FP` 列は落とす） |
+| `predicted_list.csv` | 未計算化合物の一覧。毎サイクル上書き |
+| `lgbm_model_{i}.pkl` | 3モデルのリスト |
+| `model_result_{i}.txt` | 相関係数・R2・誤差・スコアの最大最小・件数 |
+| `chart_{i}.csv` | サイクルごとの四分位点・相関係数・件数の累積表 |
+| `activelearning.log` | ログ |
+
+`chart_{i}.csv` のヘッダは
+`q0, q25, q50, q75, q100, coeficient, n_eval, n_remain, n_lib_total`
+である。**`coeficient` の綴りは直さない**（既存実装のまま）。
+
+`model_result_{i}.txt` の `RMSE` の行には `mean_squared_error` の値が入る
+（**平方根を取らない**）。数値を変えてはいけないのでラベルの誤りは直さず、
+正しい平方根の値は `RMSE_corrected` という別の行として足している。
+
+`Docking` が `NaN` の化合物（ドッキングが失敗したもの）は、相関係数などの集計から
+除くが、**計算済み化合物の一覧からは消さない。**
+
+#### 学習が失敗したとき
+
+計算済み化合物が少ないサイクルでは、LightGBM が
+`Check failed: (num_data) > (0)` で失敗することがある（既定の `min_data_in_leaf`
+に対して行数が足りない）。**そこで能動学習全体を止めない。**
+3つの fold が揃わなければ「そのサイクルは学習しなかった」として扱い、
+予測値は前のサイクルのまま残す。`--json` の出力の `cycles[].trained` と
+`cycles[].training_failures` に残るので、起きたことは必ず分かる。
+
+一部の fold だけ使わないのは、モデル数が変わると `Confidence`（標準偏差）の
+意味が変わってしまうためである。
+
+### 4.6 `ankyra schema [NAME]`
 
 設定と出力の JSON Schema を出す。AI エージェントが自己検査に使う。
 
