@@ -152,8 +152,17 @@ CMD ["--help"]
 #
 # 残る隙は「取得と導入の間に別の中身を返される」場合だけで、これは同じビルドの
 # 数十秒の間に起きる必要がある。平文 HTTP のチャンネルを使う以上これ以上は詰められない。
+#
+# **ベースは素の Ubuntu である（`nvidia/cuda` ランタイムではない）。** 実測で決めた。
+# `ud2` バイナリは CUDA のライブラリを1つも動的リンクしておらず（`ldd` で確認）、
+# Uni-Dock2 が要求する `cuda-cudart` と `libcurand` は conda-forge から入る。
+# `libcuda.so.1` は実行時に driver 側から差し込まれる。つまり
+# `nvidia/cuda:13.2.1-runtime` の CUDA ランタイム 2.2 GB は使われていない。
+# 素の Ubuntu に替えて同じドッキングを流し、`docking_results.csv` が**完全に一致**
+# することを確かめたうえで替えた（6.2 GB → 4.0 GB）。
+# 代わりに、`nvidia/cuda` が設定していた2つの環境変数を自分で設定する。
 # ---------------------------------------------------------------------------
-FROM nvidia/cuda:13.2.1-runtime-ubuntu24.04@sha256:4c17c2e7474ca1d470428b25e87e95756f51e7da3b663859894a03bc5a7ebdae AS gpu
+FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS gpu
 
 ARG UID=1000
 ARG GID=1000
@@ -174,7 +183,12 @@ LABEL org.opencontainers.image.title="ankyra" \
       org.opencontainers.image.source="https://github.com/ytworks/ankyra" \
       org.opencontainers.image.licenses="Apache-2.0"
 
-ENV PYTHONUNBUFFERED=1 \
+# 素の Ubuntu を使うので、driver を差し込ませるための設定を自分で書く
+# （`nvidia/cuda` のイメージはこれを持っている）。`compute` が無いと
+# `libcuda.so.1` が入らず GPU の計算ができない。
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \

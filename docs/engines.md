@@ -728,17 +728,16 @@ registry に問い合わせて気づいた）。すべて `docker buildx imageto
 |---|---|
 | `debian:bookworm-slim` | `sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e` |
 | `python:3.12-slim-bookworm` | `sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64` |
-| `nvidia/cuda:13.2.1-runtime-ubuntu24.04` | `sha256:4c17c2e7474ca1d470428b25e87e95756f51e7da3b663859894a03bc5a7ebdae` |
+| `ubuntu:24.04` | `sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b` |
 | `ghcr.io/astral-sh/uv:0.13.10` | `sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f` |
 
 ```bash
 docker buildx imagetools inspect debian:bookworm-slim | awk '/^Digest:/{print $2; exit}'
 ```
 
-**CUDA の版の選び方**: この機械のドライバは 595.99.02 / CUDA 13.2 なので、
-ランタイムのイメージも **13.2 系**に合わせた（13.3 系も公開されている）。
-なお Uni-Dock2 の CUDA ランタイム（`cuda-cudart` 等）は conda-forge から入るので、
-ベースイメージの CUDA はそれ自体が計算に使われるわけではない。
+**gpu のベースに CUDA のイメージを使っていない**理由は §5.4 にある（実測で
+使われていないことを確かめた）。この機械のドライバは 595.99.02 / CUDA 13.2 で、
+Uni-Dock2 の CUDA ランタイム（`cuda-cudart` / `libcurand`）は conda-forge から入る。
 
 ### 5.2 micromamba
 
@@ -756,3 +755,41 @@ https://micro.mamba.pm/api/micromamba/linux-64/2.10.0
 
 本ツールは複数モデルの PDBQT を自分で解析するので `vina_split` を呼ばない。
 固定する対象を1つ増やす理由が無いため、イメージには入れない。
+
+### 5.4 gpu イメージのベースは素の Ubuntu にした（実測で決定）
+
+最初は `nvidia/cuda:13.2.1-runtime-ubuntu24.04` をベースにしたが、
+**CUDA のランタイム（2.2 GB）が使われていない**ことが分かったので素の
+`ubuntu:24.04` に替えた。
+
+根拠:
+
+```
+$ ldd .../unidock_engine/api/python/bin/ud2
+libc.so.6       => /lib/x86_64-linux-gnu/libc.so.6
+libdl.so.2      => /lib/x86_64-linux-gnu/libdl.so.2
+libgcc_s.so.1   => <conda env>/libgcc_s.so.1
+libm.so.6       => /lib/x86_64-linux-gnu/libm.so.6
+libstdc++.so.6  => <conda env>/libstdc++.so.6
+```
+
+**CUDA のライブラリが1つも動的リンクされていない。** `/usr/local/cuda-13.2` に
+解決される依存は無い。Uni-Dock2 が要求する `cuda-cudart` と `libcurand` は
+conda-forge から conda 環境に入り、`libcuda.so.1` は実行時に NVIDIA の
+container toolkit が driver 側から差し込む。
+
+替える前と後で同じドッキング（5化合物、GPU 2枚、`--gpus all`）を流して確認した。
+
+| | ベース | 中身の大きさ | 最良スコア | `docking_results.csv` |
+|---|---|---|---|---|
+| 替える前 | `nvidia/cuda:13.2.1-runtime-ubuntu24.04` | 6.2 GB | -7.622 | （基準） |
+| 替えた後 | `ubuntu:24.04` | **4.0 GB** | -7.622 | **完全に一致** |
+
+替わりに、`nvidia/cuda` のイメージが設定していた環境変数2つを自分で設定する。
+
+```
+NVIDIA_VISIBLE_DEVICES=all
+NVIDIA_DRIVER_CAPABILITIES=compute,utility
+```
+
+`compute` が無いと `libcuda.so.1` が差し込まれず GPU の計算ができない。

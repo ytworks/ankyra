@@ -424,6 +424,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="実行せず、解決後の設定と対象件数を出す",
     )
+    al.add_argument(
+        "--resume",
+        dest="resume",
+        action="store_true",
+        default=None,
+        help="前回の実行が書いた状態ファイルから続ける（完了したサイクルをやり直さない）",
+    )
     al.set_defaults(handler=_handle_al)
 
     return parser
@@ -510,6 +517,7 @@ def _handle_al(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
         log_format=getattr(args, "log_format", None) or "text",
         quiet=bool(getattr(args, "json_output", False)),
         dry_run=bool(args.dry_run),
+        resume=bool(args.resume),
     )
     _write_result(result, args, stdout)
     return result.exit_code

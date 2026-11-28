@@ -136,6 +136,12 @@
 §3.1 の4つの根拠がそのまま効くので、**同じ版・同じ入力なら、再開した実行は
 中断しなかった場合と同じ選択・同じ数値になる。**
 
+**これは実測で確かめてある。** 2サイクルで止めて再開した実行と、4サイクル通した
+実行の出力を比べ、`docked_library_iter_*.csv` / `predicted_list.csv` /
+`chart_*.csv` / `model_result_*.txt` が**バイト単位で一致**した
+（偽の部品での検査は `tests/test_al_resume.py`、実物の Vina と実物の
+Optuna LightGBM Tuner での確認は2サイクルで実施）。
+
 - サイクル *k* の途中で落ちた場合は、サイクル *k* を丸ごとやり直す。
   ドッキングは化合物1件ごとのキャッシュから返すので再計算しないが、学習はやり直す。
   `optuna_seed` が固定なので、やり直した学習は同じ結果になる。
@@ -308,7 +314,7 @@ ankyra al --libpath FILE --pdb FILE
           [--max-score-cutoff F] [--min-score-cutoff F]
           [--degrees N] [--nbits N] [--idcol NAME] [--resultpath DIR]
           [--sf-name {vina,unidock2}] [--is-dump] [--debug] [--eps F]
-          [--template-sdf FILE] [--seed N] [--dry-run] [--json]
+          [--template-sdf FILE] [--seed N] [--resume] [--dry-run] [--json]
 ```
 
 | 引数 | 既定 | 意味 |
@@ -341,6 +347,7 @@ ankyra al --libpath FILE --pdb FILE
 | `model_result_{i}.txt` | 相関係数・R2・誤差・スコアの最大最小・件数 |
 | `chart_{i}.csv` | サイクルごとの四分位点・相関係数・件数の累積表 |
 | `activelearning.log` | ログ |
+| `al_state.json` | 再開のための状態（`PLAN.md` 3.3.8 の一覧には無い。`--resume` が読む） |
 
 `chart_{i}.csv` のヘッダは
 `q0, q25, q50, q75, q100, coeficient, n_eval, n_remain, n_lib_total`
@@ -349,6 +356,26 @@ ankyra al --libpath FILE --pdb FILE
 `model_result_{i}.txt` の `RMSE` の行には `mean_squared_error` の値が入る
 （**平方根を取らない**）。数値を変えてはいけないのでラベルの誤りは直さず、
 正しい平方根の値は `RMSE_corrected` という別の行として足している。
+
+#### `--resume`（再開）
+
+前回の実行が書いた `al_state.json` から続ける。**完了したサイクルをやり直さない。**
+
+- 状態ファイルは**1サイクルが完全に終わってから**書く（3.3.7 の10段の外側）。
+  サイクルの途中で落ちた場合は状態が1つ前のままなので、**そのサイクルを丸ごと
+  やり直す。** ドッキングは化合物1件ごとのキャッシュから返るので再計算にはならないが、
+  学習はやり直す。
+- 中身は サイクル番号・計算済み化合物・未計算化合物・`chart` の累積行・
+  初期リスト件数・乱数状態・再開の可否に効く設定。**`pickle` は使わない**（JSON のみ）。
+- **`FP` は保存しない。** SMILES から作り直す（100万件×2048ビットで 8 GB になる）。
+  そのため `--degrees` と `--nbits` が変わっていたら再開を拒否する。
+- **設定が変わっていたら拒否し、どの項目が変わったかを出す**（終了コード2）。
+  変えてよいのは `--max-iter` と `--resultpath` だけである
+  （回す回数を増やして続けるのが再開の用途だから）。
+- **状態ファイルが無ければ拒否する**（終了コード2）。`chart_*.csv` から累積行を
+  復元すると、浮動小数が文字列を経由して劣化する。
+
+再現性については §3.2（出力がバイト単位で一致することを実測で確かめてある）。
 
 `Docking` が `NaN` の化合物（ドッキングが失敗したもの）は、相関係数などの集計から
 除くが、**計算済み化合物の一覧からは消さない。**

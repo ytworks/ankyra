@@ -17,6 +17,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from ankyra.al.checkpoint import load_state, save_state
 from ankyra.al.compound import Compound
 from ankyra.al.library import (
     Featurizer,
@@ -25,7 +26,7 @@ from ankyra.al.library import (
     load_main_library,
     load_restart_library,
 )
-from ankyra.al.loop import ALState, Deps, run_active_learning
+from ankyra.al.loop import ALState, CycleReport, Deps, run_active_learning
 from ankyra.al.model import DEFAULT_TIME_BUDGET_S, EnsembleSurrogate, OptunaLGBMFoldTrainer
 from ankyra.al.rng import rand_array
 from ankyra.al.rng import seed as seed_global
@@ -148,6 +149,7 @@ def run_al(
     log_format: str = "text",
     quiet: bool = False,
     dry_run: bool = False,
+    resume: bool = False,
 ) -> CommandResult:
     """能動学習を回す。引数名は PLAN.md 3.2 の表のとおり。"""
     engine: EngineName = normalize_engine(sf_name)
@@ -173,25 +175,54 @@ def run_al(
     seed_global(seed)
     featurizer = Featurizer(radius=degrees, nbits=nbits)
 
-    # 3.3.1 の初期値。主リストだけが乱数を使う
-    main = load_main_library(libpath, idcol=idcol, featurizer=featurizer, rand=rand_array)
-    initial = (
-        load_initial_library(initial_libpath, idcol=idcol, featurizer=featurizer)
-        if initial_libpath
-        else []
-    )
-    restart = (
-        []
-        if is_skip(restart_path)
-        else load_restart_library(str(restart_path), idcol=idcol, featurizer=featurizer)
-    )
+    # 再開の可否に効く設定。状態ファイルに入れて次回と突き合わせる
+    resume_values = {
+        "libpath": libpath,
+        "initial_libpath": initial_libpath,
+        "restart_path": restart_path,
+        "pdb": pdb,
+        "center": center,
+        "size": size,
+        "boxfile": boxfile,
+        "sf_name": engine,
+        "idcol": idcol,
+        "degrees": degrees,
+        "nbits": nbits,
+        "sample_num": sample_num,
+        "min_score_cutoff": min_score_cutoff,
+        "max_score_cutoff": max_score_cutoff,
+        "n_repeat": n_repeat,
+        "template_sdf": template_sdf,
+        "seed": seed,
+    }
 
-    undocked: list[Compound] = [*initial, *main]
-    state = ALState(
-        docked=list(restart),
-        undocked=undocked,
-        n_initial_library=len(initial),
-    )
+    if resume:
+        # 状態ファイルから戻す。化合物リストは読み直さない（状態ファイルが
+        # 計算済み・未計算の両方を持っている）。乱数状態もここで戻る。
+        state = load_state(resultpath, settings=resume_values, featurize=featurizer)
+        initial_count = state.n_initial_library
+        restart_count = 0
+    else:
+        # 3.3.1 の初期値。主リストだけが乱数を使う
+        main = load_main_library(libpath, idcol=idcol, featurizer=featurizer, rand=rand_array)
+        initial = (
+            load_initial_library(initial_libpath, idcol=idcol, featurizer=featurizer)
+            if initial_libpath
+            else []
+        )
+        restart = (
+            []
+            if is_skip(restart_path)
+            else load_restart_library(str(restart_path), idcol=idcol, featurizer=featurizer)
+        )
+        undocked: list[Compound] = [*initial, *main]
+        state = ALState(
+            docked=list(restart),
+            undocked=undocked,
+            n_initial_library=len(initial),
+        )
+        initial_count = len(initial)
+        restart_count = len(restart)
 
     if dry_run:
         return CommandResult(
@@ -211,12 +242,14 @@ def run_al(
                     "max_score_cutoff": max_score_cutoff,
                     "is_dump": is_dump,
                     "seed": seed,
+                    "resume": resume,
                 },
-                "n_targets": len(undocked),
-                "n_initial_library": len(initial),
-                "n_restart": len(restart),
+                "n_targets": len(state.undocked),
+                "n_initial_library": initial_count,
+                "n_restart": restart_count,
+                "resumed_from_cycle": state.cycle if resume else None,
                 # 1サイクル目は sample_num + 初期化合物リストの件数
-                "n_first_cycle": sample_num + len(initial),
+                "n_first_cycle": sample_num + initial_count,
                 "planned_commands": [],
                 "estimated_seconds": None,
             },
@@ -248,6 +281,12 @@ def run_al(
         error_filter=build_error_filter(embed_seed=seed),
     )
 
+    resumed_from_cycle = state.cycle if resume else None
+
+    def checkpoint(current: ALState, report: CycleReport) -> None:
+        """1サイクルが完全に終わってから状態を書く（PLAN.md §7.1）。"""
+        save_state(resultpath, current, settings=resume_values)
+
     reports = run_active_learning(
         state,
         deps,
@@ -256,6 +295,7 @@ def run_al(
         min_score_cutoff=min_score_cutoff,
         max_score_cutoff=max_score_cutoff,
         resultpath=resultpath,
+        on_cycle_end=checkpoint,
     )
 
     return CommandResult(
@@ -264,8 +304,9 @@ def run_al(
             "n_cycles": len(reports),
             "n_docked": len(state.docked),
             "n_undocked": len(state.undocked),
-            "n_initial_library": len(initial),
-            "n_restart": len(restart),
+            "n_initial_library": initial_count,
+            "n_restart": restart_count,
+            "resumed_from_cycle": resumed_from_cycle,
             "cycles": [
                 {
                     "cycle": report.cycle,

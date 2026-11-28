@@ -272,24 +272,32 @@ def run_active_learning(
     min_score_cutoff: float,
     max_score_cutoff: float,
     resultpath: str,
+    on_cycle_end: Callable[[ALState, CycleReport], None] | None = None,
 ) -> list[CycleReport]:
-    """サイクルを ``max_iter`` 回まわす。"""
+    """サイクルを ``max_iter`` 回まわす。
+
+    ``on_cycle_end`` は**1サイクルが完全に終わってから**呼ばれる
+    （3.3.7 の10段の外側）。再開のための状態を書くのに使う。
+    サイクルの途中で落ちれば呼ばれないので、そのサイクルは次回やり直しになる
+    （PLAN.md §7.1）。
+    """
     reports: list[CycleReport] = []
     for cycle in range(state.cycle + 1, max_iter + 1):
         if not state.undocked:
             log.info("未計算の化合物が無くなったのでサイクル %d で止める", cycle)
             break
-        reports.append(
-            run_cycle(
-                state,
-                deps,
-                cycle=cycle,
-                sample_num=sample_num,
-                min_score_cutoff=min_score_cutoff,
-                max_score_cutoff=max_score_cutoff,
-                resultpath=resultpath,
-            )
+        report = run_cycle(
+            state,
+            deps,
+            cycle=cycle,
+            sample_num=sample_num,
+            min_score_cutoff=min_score_cutoff,
+            max_score_cutoff=max_score_cutoff,
+            resultpath=resultpath,
         )
+        reports.append(report)
+        if on_cycle_end is not None:
+            on_cycle_end(state, report)
     return reports
 
 

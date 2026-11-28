@@ -45,6 +45,39 @@ def rand_scalar() -> float:
     return float(np.random.rand())
 
 
+def get_state() -> dict[str, Any]:
+    """グローバル乱数状態を、そのまま JSON に書ける形で取り出す。
+
+    再開（``--resume``）の状態ファイルに入れる。``pickle`` は使わない
+    （PLAN.md §7.1。パッケージ名や版を変えると古い状態ファイルが読めなくなる）。
+    鍵の配列は 624 個の 32 ビット整数なので、整数の一覧として**正確に**書ける。
+    """
+    kind, key, position, has_gauss, cached = np.random.get_state()
+    return {
+        "kind": str(kind),
+        "key": [int(value) for value in key],
+        "position": int(position),
+        "has_gauss": int(has_gauss),
+        "cached_gaussian": float(cached),
+    }
+
+
+def set_state(stored: dict[str, Any]) -> None:
+    """:func:`get_state` で取り出した状態に戻す。"""
+    kind = stored["kind"]
+    if kind != "MT19937":
+        raise ValueError(f"知らない乱数生成器の種類: {kind}")
+    np.random.set_state(
+        (
+            kind,
+            np.array(stored["key"], dtype=np.uint32),
+            int(stored["position"]),
+            int(stored["has_gauss"]),
+            float(stored["cached_gaussian"]),
+        )
+    )
+
+
 def state_fingerprint() -> str:
     """グローバル乱数状態の指紋。消費を検出するのに使う。"""
     import hashlib
@@ -55,4 +88,11 @@ def state_fingerprint() -> str:
     ).hexdigest()[:16]
 
 
-__all__ = ["rand_array", "rand_scalar", "seed", "state_fingerprint"]
+__all__ = [
+    "get_state",
+    "rand_array",
+    "rand_scalar",
+    "seed",
+    "set_state",
+    "state_fingerprint",
+]
