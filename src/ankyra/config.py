@@ -234,11 +234,13 @@ def schema_registry() -> dict[str, type[BaseModel]]:
     コマンドが増えたらここに足す。遅延 import にしているのは循環参照を避けるため。
     """
     from ankyra.doctor import DoctorReport
+    from ankyra.manifest import RunManifest
 
     return {
         "common": CommonOptions,
         "box": BoxOptions,
         "doctor": DoctorReport,
+        "run_manifest": RunManifest,
     }
 
 
