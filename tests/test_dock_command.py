@@ -557,3 +557,56 @@ def test_resume_works_when_the_input_is_unchanged(
     code, stdout = run(dock_argv(library, outdir, "--resume"))
     assert code == ExitCode.OK, stdout
     assert json.loads(stdout)["n_resumed"] == 2
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not can_dock, reason="vina か Meeko が無い")
+def test_no_cache_does_not_touch_user_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**`--no-cache` が利用者の既存ファイルを上書きしない。**
+
+    中間受容体を出力先の直下に置いていたため、`--resultpath` を省略すると
+    カレント（利用者のディレクトリ）の `alpha.prepared.pdbqt` が上書きされていた。
+    いまは実行専用のディレクトリに置くので、利用者のファイルに触らない。
+    """
+    monkeypatch.chdir(tmp_path)
+    receptor = tmp_path / "alpha.pdb"
+    receptor.write_bytes(RECEPTOR.read_bytes())
+    mine = tmp_path / "alpha.prepared.pdbqt"
+    mine.write_text("利用者の大事なファイル\n", encoding="utf-8")
+    library = tmp_path / "lib.csv"
+    library.write_text("ID,SMILES\nA,CCO\n", encoding="utf-8")
+
+    argv = [
+        "dock",
+        "--engine",
+        "vina",
+        "--pdb",
+        str(receptor),
+        "--libpath",
+        str(library),
+        "--boxfile",
+        str(BOXFILE),
+        "--exhaustiveness",
+        "1",
+        "--no-cache",
+        "--json",
+    ]
+    code, stdout = run(argv)
+    assert code == ExitCode.OK, stdout
+    assert mine.read_text(encoding="utf-8") == "利用者の大事なファイル\n", (
+        "利用者のファイルが上書きされた"
+    )
+
+    # 中間受容体は実行専用のディレクトリにある
+    from ankyra.engines.commands import PRIVATE_WORK_DIRNAME
+
+    private = tmp_path / PRIVATE_WORK_DIRNAME
+    assert private.is_dir(), f"{PRIVATE_WORK_DIRNAME} が作られていない"
+    assert list(private.glob("*.pdbqt")), "中間受容体が置かれていない"
+
+    # 同条件の再開は通る（自分で作ったものは使い回してよい）
+    code, stdout = run([*argv, "--resume"])
+    assert code == ExitCode.OK, stdout
+    assert json.loads(stdout)["n_resumed"] == 1

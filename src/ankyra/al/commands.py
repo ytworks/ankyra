@@ -102,6 +102,7 @@ def build_dock_function(
     is_dump: bool,
     smiles_by_id: dict[str, str],
     excluded: list[dict[str, str]],
+    settings_sink: dict[str, Any],
     template_sdf: str | None = None,
     min_core_atoms: int | None = None,
 ) -> Any:
@@ -240,6 +241,9 @@ def build_dock_function(
                     ),
                     on_progress=record,
                 )
+                # **dock() のあとに取る。** シードやワーカ数は走ってから確定する
+                # （`dock` コマンドと同じ順序）。自動シードかどうかはここで分かる
+                settings_sink.update(impl.describe())
                 if is_dump:
                     fresh = _keep_poses(fresh, Path(resultpath) / "poses")
             outcomes.extend(fresh)
@@ -433,6 +437,9 @@ def run_al(
             exit_code=ExitCode.OK,
         )
 
+    # エンジンを立てたあとに埋まる（`--seed 0` が自動シードかどうかなど）
+    engine_settings: dict[str, Any] = {}
+
     dock = build_dock_function(
         engine=engine,
         pdb=pdb,
@@ -449,6 +456,8 @@ def run_al(
         # 前処理や共通骨格で落ちた化合物をここに集めて、結果に出す
         # 状態に直接積む。チェックポイントに入るので再開後も件数が残る
         excluded=state.excluded,
+        # 解決後のエンジン設定をここに受け取って、結果に出す
+        settings_sink=engine_settings,
         # 履歴の照合用。計算済みも未計算も含めた全化合物
         smiles_by_id={
             str(item["ID"]): str(item["SMILES"]) for item in [*state.docked, *state.undocked]
@@ -513,6 +522,11 @@ def run_al(
     return CommandResult(
         payload={
             "engine": engine,
+            # 解決後のエンジン設定。`dock` と同じ鍵が入る。
+            # `seed_is_auto` が真なら、その実行の Vina は自動シードを使っている
+            # （`--seed` 省略または `--seed 0`）ので再現しない。
+            # 1件も計算しなかった場合は null
+            "engine_settings": engine_settings or None,
             "n_cycles": len(reports),
             "n_docked": len(state.docked),
             # 実際にスコアが付いた件数。`n_docked` には失敗も入っているので

@@ -210,7 +210,7 @@ def prepare_receptor(
     cache: PrepCache | None = None,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     force: bool = False,
-    outdir_override: Path | None = None,
+    private_outdir: Path | None = None,
 ) -> PreparedReceptor:
     """受容体を ``fmt`` の形式にして返す。キャッシュがあれば使い回す。
 
@@ -220,9 +220,11 @@ def prepare_receptor(
         cache: 使うキャッシュ。``None`` なら毎回変換する。
         timeout_s: 外部コマンドを待つ上限。既定は1時間（判断14）。
         force: キャッシュを無視して作り直す。
-        outdir_override: キャッシュを使わないときの保存先。``None`` なら入力の隣。
-            ドッキングの中間ファイルは入力の隣ではなく実行の出力先に置くので、
-            呼ぶ側がここで指定する。
+        private_outdir: キャッシュを使わないときの保存先。``None`` なら入力の隣
+            （このとき既存ファイルは `force` が無ければ上書きしない）。
+            **呼ぶ側が所有しているディレクトリだけを渡すこと。** ここに渡した
+            場所の中では既存ファイルを置き換える。ドッキングの中間ファイルは
+            入力の隣でも出力先の直下でもなく、実行専用の場所に置く。
     """
     source = Path(pdb)
     if not source.is_file():
@@ -287,15 +289,19 @@ def prepare_receptor(
         # 固定名で書いていたため、同じディレクトリの `alpha.pdb` と `beta.pdb` を
         # 前処理すると両方が同じファイルに書き、先に置いた内容が失われていた
         # （戻り値も両方が後者を指す）。入力の名前を引き継ぐ。
-        final = (outdir_override or source.parent) / prepared_filename(source, fmt)
+        destination = private_outdir or source.parent
+        destination.mkdir(parents=True, exist_ok=True)
+        final = destination / prepared_filename(source, fmt)
         # **既存のファイルを黙って置き換えない。** `--force` を付けずに
         # `alpha.prepared.pdbqt` が既にある状態で走らせると、前の内容が失われていた。
-        # 置き換えてよいのは、利用者が明示的にそう言った場合か、
-        # **その実行自身の出力先に書く場合**（`outdir_override`）である。
-        # 後者を保護の対象にすると、`dock --no-cache --resume` が前回自分で作った
-        # 受容体を見つけて終了2になり、再開できなくなる（しかも案内する
-        # `--force` は `dock` に無い）。
-        if final.exists() and not force and outdir_override is None:
+        #
+        # 置き換えてよいのは、利用者が明示的にそう言った場合（`force`）か、
+        # **呼ぶ側が持っている専用のディレクトリに書く場合**（`private_outdir`）である。
+        # 後者を保護の対象にすると `dock --no-cache --resume` が前回自分で作った
+        # 受容体で止まってしまうので外しているが、**これは「呼ぶ側のものだ」と
+        # 言える場所に限る。** 出力先をそのまま使うと、`--resultpath` を省略した
+        # ときにカレント（利用者のディレクトリ）が対象になってしまう。
+        if final.exists() and not force and private_outdir is None:
             raise InputError(
                 ErrorCode.INVALID_ARGUMENT,
                 f"保存先が既にある: {final}",

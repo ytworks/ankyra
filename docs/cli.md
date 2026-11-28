@@ -342,8 +342,19 @@ ankyra dock ... --libpath retry.csv --resultpath retry_out/
 | `vina` | `engine` `exhaustiveness` `num_modes` `cpu_per_worker` `workers`（**実際に立てたプロセス数**） |
 | `unidock2` | `engine` `exhaustiveness` `num_pose` `search_mode` `template_docking` `gpus`（**実際に使った番号**） `batch_size` `initial_batch_size` `max_batch_size` |
 
+`vina` の場合は `seed`（エンジンに渡した値）と `seed_is_auto` も入る。
+**`seed_is_auto` が真なら、その実行は再現しない**（`--seed` 省略または `--seed 0`。
+Vina 1.2.7 は `seed == 0` で `auto_seed()` を呼ぶ）。
+
+`ankyra al` も同じ `engine_settings` を出す（1件も計算しなかった場合は `null`）。
+
 `--resume` で全件が完了済みだった場合はエンジンを立てないので **`null`** になる。
 鍵は常にあるので、鍵の有無で場合分けする必要はない。
+
+**`--no-cache` のときの中間受容体は `<出力先>/.ankyra-work/` に置く。**
+入力の隣や出力先の直下に置くと、`--resultpath` を省略したときに利用者の
+既存ファイル（`alpha.prepared.pdbqt` など）を上書きしてしまう。
+この専用ディレクトリの中は本ツールのものなので、再開時に作り直してよい。
 
 ### 4.5 `ankyra al`
 

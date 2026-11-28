@@ -18,7 +18,7 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from ankyra.config import EngineName, normalize_engine
 from ankyra.engines.base import DockOutcome, DockRequest, summarize
@@ -49,6 +49,10 @@ log = get_logger("dock")
 
 #: エンジンごとに要る受容体の形式（docs/engines.md）。
 RECEPTOR_FORMAT: dict[str, ReceptorFormat] = {"vina": "pdbqt", "unidock2": "dms"}
+
+#: 実行専用の作業ディレクトリ（出力先の下に作る）。**利用者のファイルと混ざらない
+#: 名前にする。** ここに置いたものは本ツールのものなので、次の実行で置き換えてよい。
+PRIVATE_WORK_DIRNAME: Final = ".ankyra-work"
 
 #: エンジンごとに要る配位子の形式。
 LIGAND_FORMAT: dict[str, str] = {"vina": "pdbqt", "unidock2": "sdf"}
@@ -124,10 +128,16 @@ def run_dock(
 
     outdir.mkdir(parents=True, exist_ok=True)
     cache = PrepCache(cache_dir, kind="receptor") if use_cache else None
-    # `--no-cache` のときは入力の隣ではなく**この実行の出力先**に置く
-    # （入力ディレクトリにファイルを作らない）
+    # `--no-cache` のときの中間受容体は**実行専用のディレクトリ**に置く。
+    # 入力の隣に置くと利用者のファイルと衝突し、出力先の直下に置くと
+    # `--resultpath` を省略したときにカレント（利用者のディレクトリ）の
+    # 既存ファイルを上書きしてしまう。名前に本ツールの印を付けて、
+    # 利用者のものと混ざらないようにする。
     receptor = prepare_receptor(
-        pdb, fmt=RECEPTOR_FORMAT[engine_name], cache=cache, outdir_override=outdir
+        pdb,
+        fmt=RECEPTOR_FORMAT[engine_name],
+        cache=cache,
+        private_outdir=outdir / PRIVATE_WORK_DIRNAME,
     )
 
     # 化合物の前処理。エラー化合物は理由つきで落とす（3.3.4）

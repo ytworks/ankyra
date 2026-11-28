@@ -478,3 +478,35 @@ def test_template_filtering_matches_between_dock_and_al(
     )
     assert code == ExitCode.PARTIAL
     assert payload["n_scored"] == 0
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not can_dock, reason="vina か Meeko が無い")
+def test_al_reports_whether_the_engine_seed_is_automatic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**`al` の出力からも自動シードかどうかが分かる。**
+
+    Vina は `--seed` 省略と `--seed 0` のどちらでも自動シードを使うので、
+    その実行は再現しない。`dock` は `engine_settings.seed_is_auto` で出していたが、
+    `al` の標準出力には区分が無く、機械から判別できなかった。
+    """
+    monkeypatch.chdir(tmp_path)
+    library = write_library(tmp_path / "lib.csv", [("A", "CCO"), ("B", "CCC")])
+
+    def seed_state(*extra: str) -> tuple[int | None, bool]:
+        outdir = tmp_path / f"out{len(extra)}{''.join(extra)}"
+        code, stdout = run(
+            [
+                *al_argv(library, outdir, sample_num="1", max_iter="1", n_repeat="1"),
+                *extra,
+            ]
+        )
+        assert code in (ExitCode.OK, ExitCode.PARTIAL), stdout
+        settings = json.loads(stdout)["engine_settings"]
+        assert settings is not None, "エンジン設定が出ていない"
+        return settings["seed"], settings["seed_is_auto"]
+
+    assert seed_state("--seed", "17") == (17, False), "0 以外は自動シードではない"
+    assert seed_state("--seed", "0") == (0, True), "0 は自動シード"
+    assert seed_state() == (None, True), "省略も自動シード"
