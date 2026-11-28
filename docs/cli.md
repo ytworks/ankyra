@@ -287,6 +287,40 @@ Vina はプロセス並列が `--batch` より速いことを実測で確認し�
 
 `Docking` 列は最良スコアで、**失敗は空欄**にする（能動学習側で NaN として読む）。
 
+#### 失敗した化合物をやり直す（`--retry-failed` は作らない）
+
+失敗した化合物は**計算済みとして記録され、自動では再試行されない。**
+`--resume` は `progress.jsonl` を読むので、失敗した化合物も「済み」として飛ばす。
+一時的な GPU のエラーなどでやり直したい場合は、**失敗一覧から別の化合物リストを
+作って、別の出力先で走らせる。**
+
+```bash
+# 1. 失敗した化合物の ID を結果の JSON から取り、SMILES は**元の化合物リスト**から引く
+#    （前処理の段階で落ちた化合物は docking_results.csv に行が無いため）
+ankyra dock ... --libpath compounds.csv --resultpath out/ --json > out/result.json
+python3 -c "
+import csv, json
+failed = {f['id'] for f in json.load(open('out/result.json'))['failed']}
+rows = [r for r in csv.DictReader(open('compounds.csv')) if r['ID'] in failed]
+with open('retry.csv', 'w', newline='') as handle:
+    writer = csv.DictWriter(handle, ['ID', 'SMILES'])
+    writer.writeheader()
+    writer.writerows({'ID': r['ID'], 'SMILES': r['SMILES']} for r in rows)
+print(len(rows), '件をやり直す')
+"
+
+# 2. 別の出力先で走らせる（同じ出力先に --resume を付けると飛ばされる）
+ankyra dock ... --libpath retry.csv --resultpath retry_out/
+```
+
+`--retry-failed` のような引数は**作らない**。「何回やり直すか」「どの失敗を
+やり直す対象とみなすか」は呼ぶ側が決めることで、本ツールが決めると
+決め方が1つに固定されてしまう。上の2段で十分である。
+
+能動学習の場合、失敗した化合物は `Docking` が `NaN` のまま計算済み一覧に残り、
+3.3.8 の集計から除かれる（3.3.5 の外れ値除去にも引っかかるので学習にも入らない）。
+選択対象には戻らないので、やり直したい場合も上と同じく別の実行にする。
+
 #### `engine_settings`（解決後のエンジン設定）
 
 `--json` の出力に `engine_settings` が入る。**ログは標準エラー出力に出るので、
