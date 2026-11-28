@@ -547,3 +547,33 @@ def test_real_docking_on_two_gpus(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     )
     assert [o.compound_id for o in outcomes] == list(files.paths), "入力順に戻る"
     assert all(o.ok for o in outcomes), [o.error for o in outcomes]
+
+
+def test_build_config_uses_absolute_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """設定に入れるパスは絶対パスにする。
+
+    unidock2 docking は作業ディレクトリを移して走らせるので、相対パスは
+    作業ディレクトリ基準で解決されてしまう。実際にこれで参照化合物が
+    見つからず `Bad input file <作業ディレクトリ>/tests/.../reference.sdf` になった。
+    """
+    monkeypatch.chdir(tmp_path)
+    for name in ("r.dms", "b.txt", "ref.sdf"):
+        Path(name).write_text("x\n", encoding="utf-8")
+
+    config = build_config(
+        receptor=Path("r.dms"),
+        ligand_batch=Path("b.txt"),
+        center=(0.0, 0.0, 0.0),
+        size=(20.0, 20.0, 20.0),
+        output_sdf=Path("pose.sdf"),
+        temp_dir=Path("tmp"),
+        settings=UniDock2Settings(template_docking=True, reference_sdf="ref.sdf"),
+    )
+    for value in (
+        config["Required"]["receptor"],
+        config["Required"]["ligand_batch"],
+        config["Preprocessing"]["reference_sdf_file_name"],
+        config["Preprocessing"]["temp_dir_name"],
+        config["Preprocessing"]["output_docking_pose_sdf_file_name"],
+    ):
+        assert Path(value).is_absolute(), f"相対パスが残っている: {value}"

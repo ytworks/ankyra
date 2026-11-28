@@ -166,15 +166,21 @@ def build_config(
 
     「YAML に書かなかった項目は既定値が使われる」という仕様に対し、
     全項目を書き出すのが指示書5.2 の要求である。
+
+    **設定に入れるパスはすべて絶対パスにする。** ``unidock2 docking`` は
+    作業ディレクトリを移して走らせるので、相対パスは作業ディレクトリ基準で
+    解決されてしまう。実際にこれで参照化合物が見つからず
+    ``OSError: File error: Bad input file <作業ディレクトリ>/tests/fixtures/reference.sdf``
+    になった。
     """
     config: dict[str, Any] = {
         section: dict(values) for section, values in UNIDOCK2_CONFIG_SCHEMA.items()
     }
     config["Required"].update(
         {
-            "receptor": str(receptor),
+            "receptor": str(Path(receptor).resolve()),
             "ligand": None,
-            "ligand_batch": str(ligand_batch),
+            "ligand_batch": str(Path(ligand_batch).resolve()),
             "center": [float(value) for value in center],
         }
     )
@@ -198,11 +204,15 @@ def build_config(
             # 中心を勝手に再計算させない。明示した中心を使う
             "compute_center": False,
             "template_docking": settings.template_docking,
-            "reference_sdf_file_name": settings.reference_sdf,
+            "reference_sdf_file_name": (
+                str(Path(settings.reference_sdf).resolve())
+                if settings.reference_sdf is not None
+                else None
+            ),
             "core_atom_mapping_dict_list": settings.core_atom_mapping,
             # 中間ディレクトリは成功しても消えないので、場所を指定して自分で掃除する
-            "temp_dir_name": str(temp_dir),
-            "output_docking_pose_sdf_file_name": str(output_sdf),
+            "temp_dir_name": str(Path(temp_dir).resolve()),
+            "output_docking_pose_sdf_file_name": str(Path(output_sdf).resolve()),
         }
     )
     validate_config(config)

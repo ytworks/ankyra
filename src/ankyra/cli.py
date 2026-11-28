@@ -350,6 +350,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="実行せず、予定と見積りを出す",
     )
     dock.add_argument(
+        "--core-atom-mapping",
+        "--core_atom_mapping",
+        dest="core_atom_mapping",
+        default=None,
+        metavar="FILE",
+        help="共通骨格の原子対応を手で指定する JSON（既定は自動）",
+    )
+    dock.add_argument(
+        "--min-core-atoms",
+        "--min_core_atoms",
+        dest="min_core_atoms",
+        type=int,
+        default=None,
+        help="共通骨格とみなす最小の重原子数（既定は参照化合物の重原子数の半分）",
+    )
+    dock.add_argument(
         "--gpus",
         dest="gpus",
         default=None,
@@ -475,6 +491,8 @@ def _handle_dock(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
         use_cache=not bool(args.no_cache),
         cache_dir=args.cache_dir,
         template_sdf=args.template_sdf,
+        core_atom_mapping=args.core_atom_mapping,
+        min_core_atoms=args.min_core_atoms,
         gpus=args.gpus,
         batch_size=_batch_size(args.batch_size),
         max_batch_size=args.max_batch_size,

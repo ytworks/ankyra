@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import shutil
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +72,8 @@ def run_dock(
     use_cache: bool = True,
     cache_dir: str | Path | None = None,
     template_sdf: str | Path | None = None,
+    core_atom_mapping: str | Path | None = None,
+    min_core_atoms: int | None = None,
     gpus: str | None = None,
     batch_size: int | None = None,
     max_batch_size: int | None = None,
@@ -112,6 +115,15 @@ def run_dock(
             exit_code=ExitCode.OK,
         )
 
+    # **入力の検証は、環境に依存する処理より前に行う。**
+    # 受容体の変換は外部エンジンを呼ぶので、参照化合物の不備より先に
+    # 「エンジンが無い」で落ちると、利用者に最も有用なエラーが隠れてしまう。
+    reference = None
+    if template_sdf is not None:
+        from ankyra.prep.template import load_reference
+
+        reference = load_reference(template_sdf, box=box)
+
     outdir.mkdir(parents=True, exist_ok=True)
     cache = PrepCache(cache_dir, kind="receptor") if use_cache else None
     receptor = prepare_receptor(pdb, fmt=RECEPTOR_FORMAT[engine_name], cache=cache)
@@ -120,6 +132,29 @@ def run_dock(
     compounds = list(zip(library.ids, library.smiles, strict=True))
     prepared = remove_error_compounds(compounds, embed_seed=seed)
     failures: list[dict[str, str]] = [item.to_dict() for item in prepared.dropped]
+
+    # 共通骨格の絞り込み（参照化合物は上で既に検証してある）
+    reference_info: dict[str, Any] | None = None
+    if reference is not None:
+        from ankyra.prep.template import (
+            default_min_core_atoms,
+            filter_by_common_core,
+            load_core_atom_mapping,
+        )
+
+        threshold = default_min_core_atoms(reference) if min_core_atoms is None else min_core_atoms
+        kept, dropped_by_core = filter_by_common_core(
+            reference, prepared.prepared, min_core_atoms=threshold
+        )
+        prepared = replace(prepared, prepared=kept)
+        failures.extend(item.to_dict() for item in dropped_by_core)
+        reference_info = {
+            **reference.to_dict(),
+            "min_core_atoms": threshold,
+            "n_dropped_by_core": len(dropped_by_core),
+        }
+        if core_atom_mapping is not None:
+            reference_info["n_core_atom_mapping"] = len(load_core_atom_mapping(core_atom_mapping))
 
     # 再開: 既に終わった化合物を飛ばす
     progress_path = outdir / PROGRESS_FILENAME
@@ -160,6 +195,7 @@ def run_dock(
                 batch_size=batch_size,
                 max_batch_size=max_batch_size,
                 template_sdf=template_sdf,
+                core_atom_mapping=core_atom_mapping,
             )
             outcomes = engine_impl.dock(request)
             if dump_poses:
@@ -184,6 +220,7 @@ def run_dock(
     n_failed = len(failures)
     payload: dict[str, Any] = {
         "engine": engine_name,
+        "reference": reference_info,
         "receptor": receptor.to_dict(),
         "box": box.to_dict(),
         "n_input": n_total,
@@ -246,17 +283,22 @@ def _build_engine(
     batch_size: int | None = None,
     max_batch_size: int | None = None,
     template_sdf: str | Path | None = None,
+    core_atom_mapping: str | Path | None = None,
 ) -> Any:
     """エンジンの実体を作る。"""
     if engine_name == "unidock2":
         from ankyra.engines.unidock2 import MultiGpuUniDock2Engine, UniDock2Settings
         from ankyra.parallel.gpu import DEFAULT_MAX_BATCH, resolve_gpus
+        from ankyra.prep.template import load_core_atom_mapping
 
         settings = UniDock2Settings(
             exhaustiveness=exhaustiveness if exhaustiveness is not None else 512,
             num_pose=num_modes if num_modes is not None else 10,
             template_docking=template_sdf is not None,
             reference_sdf=str(template_sdf) if template_sdf is not None else None,
+            core_atom_mapping=(
+                load_core_atom_mapping(core_atom_mapping) if core_atom_mapping is not None else None
+            ),
         )
         return MultiGpuUniDock2Engine(
             settings=settings,
