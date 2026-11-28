@@ -311,3 +311,28 @@ def test_progress_is_valid_jsonl(tmp_path: Path) -> None:
     assert len(lines) == 2
     for line in lines:
         json.loads(line)
+
+
+def test_process_pool_does_not_use_fork() -> None:
+    """スレッドがある状態での fork は子プロセスのデッドロックを招く。
+
+    Python 3.12 はそれを DeprecationWarning で警告する。本ツールは OpenMP の
+    スレッド数を設定して動くので、RDKit や numpy を触った後は必ずスレッドがある。
+    """
+    from ankyra.parallel.cpu import safe_context
+
+    assert safe_context().get_start_method() in ("forkserver", "spawn")
+
+
+def test_map_unordered_emits_no_fork_warning() -> None:
+    import warnings
+
+    import numpy  # noqa: F401 - スレッドを持つ状態を作るために読み込む
+    from rdkit import Chem
+
+    Chem.MolFromSmiles("CCO")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        map_unordered(_double, [(1,), (2,)], workers=2)
+    messages = [str(w.message) for w in caught]
+    assert not [m for m in messages if "fork()" in m], messages

@@ -1,5 +1,13 @@
 """CPU のプロセス並列（PLAN.md 7.1）。
 
+**子プロセスの起こし方は ``forkserver``（無ければ ``spawn``）にする。``fork`` は使わない。**
+Python 3.12 は、スレッドがある状態での ``fork`` に対して
+``This process is multi-threaded, use of fork() may lead to deadlocks in the child``
+という警告を出す。本ツールは OpenMP のスレッド数を設定して動く（ankyra.threads）ので、
+RDKit や numpy を触った後のプロセスは必ずスレッドを持っている。``fork`` のままだと
+子プロセスがロックを握ったまま生まれて止まりうる。``forkserver`` は単一スレッドの
+中継プロセスから fork するので、この危険が無い。
+
 - **ワーカ数の既定は物理コア数。** コンテナの CPU 制限も見る。
 - **作業の分配は動的にする。** 化合物ごとに計算時間が大きく違うため、
   固定分割にしない（`ProcessPoolExecutor.submit` を全件に出し、終わった順に受ける）。
@@ -10,6 +18,7 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
@@ -21,6 +30,20 @@ from ankyra.logging_setup import get_logger
 log = get_logger("parallel.cpu")
 
 ResultT = TypeVar("ResultT")
+
+#: 子プロセスの起こし方。左から順に使える方法を探す。``fork`` は入れない。
+_START_METHODS: tuple[str, ...] = ("forkserver", "spawn")
+
+
+def safe_context() -> multiprocessing.context.BaseContext:
+    """スレッドがあっても安全に子プロセスを起こせる文脈を返す。"""
+    available = multiprocessing.get_all_start_methods()
+    for method in _START_METHODS:
+        if method in available:
+            return multiprocessing.get_context(method)
+    # ここに来ることは無いが、来たら既定に任せる
+    return multiprocessing.get_context()
+
 
 #: `/proc/cpuinfo` から物理コア数を読むときの手がかり。
 _PHYSICAL_HINT = ("core id", "physical id")
@@ -111,7 +134,7 @@ def map_unordered(
         extra={"n_tasks": len(tasks), "workers": count},
     )
     results: list[ResultT] = []
-    with ProcessPoolExecutor(max_workers=count) as executor:
+    with ProcessPoolExecutor(max_workers=count, mp_context=safe_context()) as executor:
         # 全件を投入して、終わった順に受ける。これが動的な分配になる
         # （固定分割にすると、重い化合物が偏ったワーカの終了を待つことになる）。
         pending = {executor.submit(_call, function, task) for task in tasks}
@@ -134,4 +157,5 @@ __all__ = [
     "logical_cpu_count",
     "map_unordered",
     "physical_cpu_count",
+    "safe_context",
 ]
