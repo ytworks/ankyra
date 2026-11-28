@@ -428,3 +428,53 @@ def test_docking_history_is_refused_when_the_receptor_changed(
         stamp.of("A")["compound"]
         != ProgressStamp(smiles_by_id={"A": "CCC"}, settings=first).of("A")["compound"]
     ), "SMILES が違えば指紋も違う"
+
+
+@pytest.mark.skipif(shutil.which("unidock2") is None, reason="unidock2 が無い")
+def test_template_filtering_matches_between_dock_and_al(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**同じテンプレートと同じ化合物で、`dock` と `al` の計算対象が一致する。**
+
+    `al` に参照 SDF の検証と共通骨格による除外が無かったため、`dock` が
+    `no_common_core` として落とす化合物を `al` はエンジンまで渡し、
+    その結果で学習していた（同じ入力なのに計算条件が違っていた）。
+
+    エンジンを呼ばずに確かめるため、ドッキング関数は差し替える。
+    """
+    monkeypatch.chdir(tmp_path)
+    library = write_library(tmp_path / "lib.csv", [("A", "CCO")])
+    reference = FIXTURES / "reference.sdf"
+
+    import ankyra.al.commands as commands
+
+    reached: list[str] = []
+    real_builder = commands.build_dock_function
+
+    def spying_builder(**kwargs: Any) -> Any:
+        inner = real_builder(**kwargs)
+
+        def dock(compounds: Any) -> dict[str, float]:
+            reached.extend(str(item["ID"]) for item in compounds)
+            scores: dict[str, float] = inner(compounds)
+            return scores
+
+        return dock
+
+    monkeypatch.setattr(commands, "build_dock_function", spying_builder)
+    code, stdout = run(
+        [
+            *al_argv(library, tmp_path / "out", sample_num="1", max_iter="1"),
+            "--sf-name",
+            "unidock2",
+            "--template-sdf",
+            str(reference),
+        ]
+    )
+    payload = json.loads(stdout)
+    reasons = {item["reason"] for item in payload["failed"]}
+    assert "no_common_core" in reasons, (
+        f"共通骨格で落とすべき化合物が落ちていない: {payload['failed']}"
+    )
+    assert code == ExitCode.PARTIAL
+    assert payload["n_scored"] == 0

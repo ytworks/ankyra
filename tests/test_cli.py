@@ -166,7 +166,18 @@ def test_doctor_detects_installed_but_unimportable_package(
     assert lightgbm["status"] == "error"
     assert lightgbm["version"], "版は取れているので記録する"
     assert "libgomp" in str(lightgbm["output"]), "読み込み失敗の理由をそのまま残す"
-    assert "libgomp1" in str(lightgbm["hint"]), "OpenMP の直し方を hint に出す"
+    # **hint は走っている環境に合ったものを出す。** ここを `libgomp1` 固定で
+    # 検査していたため、macOS では実装が正しく `brew install libomp` を出していても
+    # テストだけが落ちていた（Linux 固有のパッケージ名を期待していた）。
+    import platform
+
+    from ankyra.doctor import _OPENMP_REMEDIATION
+
+    expected = _OPENMP_REMEDIATION.get(platform.system())
+    if expected is not None:
+        assert expected in str(lightgbm["hint"]), f"{platform.system()} 向けの直し方が hint に無い"
+    else:
+        assert "OpenMP" in str(lightgbm["hint"]), "知らない環境でも OpenMP の話だと分かる"
     assert payload["ok"] is False, "required が欠けているので ok は False"
     assert code == ExitCode.ENVIRONMENT
 

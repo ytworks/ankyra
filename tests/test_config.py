@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from ankyra.config import (
@@ -18,6 +21,8 @@ from ankyra.config import (
     schema_registry,
 )
 from ankyra.errors import ErrorCode, ExitCode, InputError, UsageError
+
+FIXTURES = Path(__file__).parent / "fixtures"
 
 # --------------------------------------------------------------------------
 # エンジン名（PLAN.md 3.2）
@@ -192,3 +197,53 @@ def test_unknown_schema_name() -> None:
         get_schema("nope")
     assert caught.value.code == ErrorCode.INVALID_ARGUMENT
     assert "common" in caught.value.hint
+
+
+# --------------------------------------------------------------------------
+# 設定ファイルの優先順位と検証（レビュー [3]）
+# --------------------------------------------------------------------------
+def test_config_file_beats_the_argument_default(tmp_path: Path) -> None:
+    """**既定値を持つ引数でも、設定ファイルの値が効く。**
+
+    「指定されていない」を値が `None` かどうかで判定していたため、
+    `--engine` のように既定値（`vina`）を持つ引数では、ファイルに
+    `engine: unidock2` と書いても黙って `vina` で走っていた。
+    """
+    from ankyra.cli import explicit_cli_keys
+
+    # 何も渡していなければ、明示された項目は（サブコマンド名以外）無い
+    keys = explicit_cli_keys(["dock", "--pdb", "r.pdb"])
+    assert "pdb" in keys
+    assert "engine" not in keys, "渡していない引数が「明示された」になっている"
+    assert "exhaustiveness" not in keys
+
+    # 渡せば入る
+    keys = explicit_cli_keys(["dock", "--pdb", "r.pdb", "--engine", "unidock2"])
+    assert "engine" in keys
+
+
+def test_config_file_values_are_type_checked(tmp_path: Path) -> None:
+    """ファイルの値は引数の型・選択肢・個数で検証する。
+
+    検証しないと `exhaustiveness: bad` が終了0で通り、あとで分かりにくい形で
+    失敗する。
+    """
+    import io
+
+    from ankyra.cli import main
+    from ankyra.errors import ExitCode
+
+    def run_dock(config: Mapping[str, Any]) -> int:
+        path = tmp_path / "c.yaml"
+        path.write_text(yaml.safe_dump(dict(config)), encoding="utf-8")
+        return main(["dock", "--config", str(path), "--dry-run", "--json"], stdout=io.StringIO())
+
+    base = {
+        "pdb": str(FIXTURES / "receptor.pdb"),
+        "libpath": str(FIXTURES / "compounds.csv"),
+        "boxfile": str(FIXTURES / "box.csv"),
+    }
+    assert run_dock(base) == ExitCode.OK, "正しい設定が通らない"
+    assert run_dock({**base, "exhaustiveness": "bad"}) == ExitCode.USAGE
+    assert run_dock({**base, "center": [1.0, 2.0]}) == ExitCode.USAGE, "3値のはずが2値"
+    assert run_dock({**base, "resume": "yes"}) == ExitCode.USAGE, "真偽値のはずが文字列"
