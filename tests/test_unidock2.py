@@ -255,14 +255,13 @@ def test_score_tag_name() -> None:
 # --------------------------------------------------------------------------
 def fake_three_gpus(monkeypatch: pytest.MonkeyPatch, *, allowed: str | None = None) -> None:
     """偽の ``nvidia-smi`` で3枚に固定する。``allowed`` は親の割り当て。"""
+    import shutil
     import subprocess
 
-    import ankyra.parallel.gpu as gpu_module
-
     lines = "\n".join(f"{index}, FakeGPU, 81920" for index in range(3))
-    monkeypatch.setattr(gpu_module.shutil, "which", lambda name: "/usr/bin/nvidia-smi")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/nvidia-smi")
     monkeypatch.setattr(
-        gpu_module.subprocess,
+        subprocess,
         "run",
         lambda *a, **k: subprocess.CompletedProcess(args=[], returncode=0, stdout=lines, stderr=""),
     )

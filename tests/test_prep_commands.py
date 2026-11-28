@@ -153,10 +153,18 @@ def test_seed_makes_output_reproducible(tmp_path: Path) -> None:
                 "--json",
             ]
         )
+    # 実行の記録は出力先のパスと時刻を含むので、当然一致しない（結果ではない）
+    from ankyra.manifest import MANIFEST_FILENAME
+
+    compared = 0
     for name in sorted(p.name for p in first.iterdir()):
+        if name == MANIFEST_FILENAME:
+            continue
         assert (first / name).read_text(encoding="utf-8") == (second / name).read_text(
             encoding="utf-8"
         ), f"{name} が再現していない"
+        compared += 1
+    assert compared > 0, "比べるファイルが無い"
 
 
 def test_unknown_format_is_rejected(tmp_path: Path) -> None:

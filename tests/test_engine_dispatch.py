@@ -42,17 +42,16 @@ def test_uuid_mask_does_not_filter_by_index(monkeypatch: pytest.MonkeyPatch) -> 
 
 def fake_nvidia_smi(monkeypatch: pytest.MonkeyPatch, count: int) -> None:
     """``nvidia-smi`` の出力を差し替える。**`CUDA_VISIBLE_DEVICES` を見ない**本物の挙動。"""
+    import shutil
     import subprocess
 
-    import ankyra.parallel.gpu as gpu_module
-
     lines = "\n".join(f"{index}, FakeGPU, 81920" for index in range(count))
-    monkeypatch.setattr(gpu_module.shutil, "which", lambda name: "/usr/bin/nvidia-smi")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/nvidia-smi")
 
     def fake_run(*_: Any, **__: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(args=[], returncode=0, stdout=lines + "\n", stderr="")
 
-    monkeypatch.setattr(gpu_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
 
 
 def test_discovery_is_limited_to_the_allowed_devices(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -14,13 +14,14 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Callable, Sequence
-from typing import IO, Any
+from typing import IO, Any, Final
 
 from ankyra import PROGRAM_NAME, __version__
 from ankyra.al.arguments import add_al_arguments
-from ankyra.config import dumps_json, get_schema
+from ankyra.config import dumps_json, get_schema, load_config_file
 from ankyra.errors import AnkyraError, ErrorCode, ExitCode, UsageError, emit_error
 from ankyra.logging_setup import configure_logging, get_logger
+from ankyra.manifest import utc_now
 from ankyra.threads import OMP_THREADS_VAR, configure_thread_limits
 
 
@@ -140,7 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
         help="受容体を PDBQT / DMS にしてキャッシュする",
     )
-    prep_receptor.add_argument("--pdb", required=True, metavar="FILE", help="受容体の PDB")
+    prep_receptor.add_argument("--pdb", metavar="FILE", help="受容体の PDB")
     prep_receptor.add_argument(
         "--format",
         dest="fmt",
@@ -186,7 +187,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="実行せず、予定と見積りを出す",
     )
-    prep_receptor.set_defaults(handler=_handle_prep_receptor)
+    prep_receptor.set_defaults(
+        handler=_handle_prep_receptor, required_values=("pdb",), manifest_dir_attr="outdir"
+    )
 
     prep_ligands = prep_kinds.add_parser(
         "ligands",
@@ -194,7 +197,7 @@ def build_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
         help="化合物リストを前処理し、エラー化合物を除いて書き出す",
     )
-    prep_ligands.add_argument("--libpath", required=True, metavar="FILE", help="化合物リストCSV")
+    prep_ligands.add_argument("--libpath", metavar="FILE", help="化合物リストCSV")
     prep_ligands.add_argument(
         "--format",
         dest="fmt",
@@ -222,7 +225,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="実行せず、予定と見積りを出す",
     )
-    prep_ligands.set_defaults(handler=_handle_prep_ligands)
+    prep_ligands.set_defaults(
+        handler=_handle_prep_ligands, required_values=("libpath",), manifest_dir_attr="outdir"
+    )
     prep.set_defaults(handler=_handle_prep_without_kind)
 
     dock = subcommands.add_parser(
@@ -240,8 +245,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="vina",
         help="vina か unidock2（unidock は unidock2 の別名）",
     )
-    dock.add_argument("--pdb", required=True, metavar="FILE", help="受容体の PDB")
-    dock.add_argument("--libpath", required=True, metavar="FILE", help="化合物リストCSV")
+    dock.add_argument("--pdb", metavar="FILE", help="受容体の PDB")
+    dock.add_argument("--libpath", metavar="FILE", help="化合物リストCSV")
     dock.add_argument(
         "--center",
         nargs=3,
@@ -395,7 +400,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="GPU メモリのうち使ってよい割合（既定 0.9、Uni-Dock2 のみ）",
     )
-    dock.set_defaults(handler=_handle_dock)
+    dock.set_defaults(
+        handler=_handle_dock, required_values=("pdb", "libpath"), manifest_dir_attr="resultpath"
+    )
 
     al = subcommands.add_parser(
         "al",
@@ -431,7 +438,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="前回の実行が書いた状態ファイルから続ける（完了したサイクルをやり直さない）",
     )
-    al.set_defaults(handler=_handle_al)
+    al.set_defaults(
+        handler=_handle_al, required_values=("libpath", "pdb"), manifest_dir_attr="resultpath"
+    )
 
     return parser
 
@@ -648,6 +657,159 @@ def _handle_schema(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
 
 
 # --------------------------------------------------------------------------
+#: 設定ファイルで指定できない項目。実行のたびに決めるものや、ファイルに
+#: 書いても意味がないもの。**これをファイルに書いたらエラーにする。**
+NON_CONFIGURABLE: Final = frozenset(
+    {
+        "handler",
+        "required_values",
+        "manifest_dir_attr",
+        "config",
+        "json_output",
+        "command",
+    }
+)
+
+
+def configurable_keys(args: argparse.Namespace) -> set[str]:
+    """このサブコマンドが設定ファイルから受け取れるキー。"""
+    return {key for key in vars(args) if key not in NON_CONFIGURABLE}
+
+
+def apply_config_file(args: argparse.Namespace) -> None:
+    """``--config`` の内容を引数に合成する。
+
+    **コマンドラインで明示した値が勝つ。** 引数の既定値はすべて ``None`` にして
+    あるので、``None`` を「指定されていない」として扱える（docs/cli.md §2）。
+
+    知らないキーは**黙って無視せずエラーにする**（§2.1）。Uni-Dock2 が未知の
+    YAML キーを無言で捨てて箱が既定値で走る、という落とし穴を踏んだので、
+    同じことを本ツールでは起こさない。
+    """
+    path = getattr(args, "config", None)
+    if not path:
+        return
+    file_values = load_config_file(path)
+    allowed = configurable_keys(args)
+    unknown = sorted(set(file_values) - allowed)
+    if unknown:
+        raise UsageError(
+            ErrorCode.INVALID_CONFIG_FILE,
+            f"設定ファイルに知らない項目がある: {', '.join(unknown)}",
+            f"このコマンドで使える項目: {', '.join(sorted(allowed))}",
+        )
+    applied: list[str] = []
+    for key, value in file_values.items():
+        if getattr(args, key, None) is None:
+            setattr(args, key, value)
+            applied.append(key)
+    if applied:
+        get_logger().debug(
+            "設定ファイルから %d 項目を使った: %s",
+            len(applied),
+            ", ".join(sorted(applied)),
+            extra={"config": str(path), "applied": sorted(applied)},
+        )
+
+
+def require_values(args: argparse.Namespace) -> None:
+    """必須項目が揃っているかを**合成の後に**確かめる。
+
+    argparse の ``required=True`` で見ていたため、必須項目を設定ファイルだけに
+    書くと引数解析の時点で止まっていた（設定ファイルを読む前なので当然そうなる）。
+    """
+    missing = [
+        name for name in getattr(args, "required_values", ()) if getattr(args, name, None) is None
+    ]
+    if missing:
+        flags = ", ".join(f"--{name.replace('_', '-')}" for name in missing)
+        raise UsageError(
+            ErrorCode.MISSING_ARGUMENT,
+            f"必須の項目が指定されていない: {flags}",
+            f"コマンドラインで {flags} を渡すか、--config のファイルに書くこと",
+        )
+
+
+#: 入力ファイルとして記録する引数。内容のハッシュをマニフェストに残す。
+MANIFEST_INPUT_ATTRS: Final = (
+    "pdb",
+    "libpath",
+    "boxfile",
+    "initial_libpath",
+    "restart_path",
+    "template_sdf",
+    "core_atom_mapping",
+)
+
+
+def write_run_manifest(
+    args: argparse.Namespace, *, started_at: str, exit_code: int, argv: Sequence[str] | None
+) -> None:
+    """``run_manifest.json`` を出力先に書く（docs/cli.md §5.4 の約束）。
+
+    **計算コマンドから必ず書く。** `start_manifest` と `write_manifest` は
+    用意してあったのに誰も呼んでおらず、約束していた「入力ハッシュ・版・設定・
+    シードを結果から追跡できる」が成り立っていなかった。
+
+    書けなくても計算の結果は正しいので、**書けないことで実行を失敗させない**
+    （出力先が読み取り専用の場合など）。警告だけ出す。
+    """
+    attribute = getattr(args, "manifest_dir_attr", None)
+    if attribute is None or getattr(args, "dry_run", False):
+        return
+    directory = getattr(args, attribute, None)
+    if not directory:
+        return
+
+    from ankyra.manifest import start_manifest, write_manifest
+
+    settings = {
+        key: value for key, value in sorted(vars(args).items()) if key not in NON_CONFIGURABLE
+    }
+    inputs = [
+        getattr(args, name)
+        for name in MANIFEST_INPUT_ATTRS
+        if isinstance(getattr(args, name, None), str)
+    ]
+    manifest = start_manifest(
+        command=[PROGRAM_NAME, *(list(argv) if argv is not None else sys.argv[1:])],
+        settings=settings,
+        seed=getattr(args, "seed", None),
+        inputs=list(inputs),
+        engines=_engine_versions(args),
+    )
+    manifest = manifest.model_copy(update={"finished_at": utc_now(), "exit_code": int(exit_code)})
+    try:
+        path = write_manifest(directory, manifest)
+    except OSError as error:
+        get_logger().warning(
+            "実行の記録を書けなかった: %s（%s）",
+            directory,
+            error.strerror or error,
+        )
+        return
+    get_logger().debug("実行の記録を書いた: %s", path, extra={"path": str(path)})
+
+
+def _engine_versions(args: argparse.Namespace) -> dict[str, str | None]:
+    """使ったエンジンの版だけを調べる。使っていないエンジンは見ない。"""
+    name = getattr(args, "engine", None) or getattr(args, "sf_name", None)
+    if name is None:
+        return {}
+    from ankyra.config import normalize_engine
+
+    try:
+        resolved = normalize_engine(str(name))
+    except AnkyraError:
+        return {}
+    from ankyra.doctor import check_unidock2, check_vina
+
+    if resolved == "vina":
+        return {resolved: check_vina().version}
+    # unidock2 は `unidock2` と `ud2` の2つを返す。版は同じなので先頭を使う
+    return {resolved: check_unidock2()[0].version}
+
+
 def main(argv: Sequence[str] | None = None, *, stdout: IO[str] | None = None) -> int:
     """入口。終了コードを返す（console_scripts が ``sys.exit`` に渡す）。"""
     out = stdout if stdout is not None else sys.stdout
@@ -680,10 +842,19 @@ def main(argv: Sequence[str] | None = None, *, stdout: IO[str] | None = None) ->
         parser.print_help(sys.stderr)
         return int(ExitCode.USAGE)
 
+    started_at = utc_now()
     try:
-        return int(handler(args, out))
+        # 設定ファイルを**入力の検証より前に**合成する（docs/cli.md §2）。
+        # 既定値 → ファイル → 明示したコマンドライン引数、の順。
+        apply_config_file(args)
+        require_values(args)
+        code = int(handler(args, out))
+        write_run_manifest(args, started_at=started_at, exit_code=code, argv=argv)
+        return code
     except AnkyraError as error:
         emit_error(error)
+        # 失敗した実行も記録する（どの入力でどう失敗したかを追えるようにする）
+        write_run_manifest(args, started_at=started_at, exit_code=int(error.exit_code), argv=argv)
         return int(error.exit_code)
     except KeyboardInterrupt:
         emit_error(
