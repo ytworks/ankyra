@@ -19,7 +19,7 @@ import hashlib
 import json
 import math
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
@@ -129,10 +129,21 @@ class ProgressStamp:
     smiles_by_id: dict[str, str]
     #: スコアに効く設定の指紋（呼ぶ側が :func:`settings_fingerprint` で作る）。
     settings: str
+    #: 化合物ごとに違い、結果に効くもの（テンプレートの原子対応など）。
+    #: ファイル全体のハッシュでは、**どの化合物にどれが当たったか**が変わった
+    #: 場合を捕まえられない（ID も SMILES も同じままなので）。
+    extra_by_id: dict[str, Any] = field(default_factory=dict)
 
     def of(self, compound_id: str) -> dict[str, str]:
+        extra = self.extra_by_id.get(compound_id)
+        payload = {
+            "smiles": self.smiles_by_id.get(compound_id, ""),
+            "extra": extra,
+        }
         return {
-            "compound": _fingerprint(self.smiles_by_id.get(compound_id, "")),
+            "compound": _fingerprint(
+                json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+            ),
             "settings": self.settings,
         }
 

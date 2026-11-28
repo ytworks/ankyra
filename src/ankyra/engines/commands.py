@@ -163,8 +163,20 @@ def run_dock(
     # 合わなければ止める（同じ ID で中身を差し替えた場合、受容体やボックスや
     # 探索の強さを変えた場合）。
     progress_path = outdir / PROGRESS_FILENAME
+    # 原子対応は化合物ごとに違い、**どの対応が当たったか**で結果が変わる。
+    # ファイルのハッシュだけでは、CSV の並びを変えて別の対応が当たった場合を
+    # 捕まえられない（ID も SMILES も同じままなので）
+    resolved_mapping: dict[str, Any] = {}
+    if core_atom_mapping is not None:
+        from ankyra.prep.template import load_core_atom_mapping, resolve_core_atom_mapping
+
+        resolved_mapping = resolve_core_atom_mapping(
+            load_core_atom_mapping(core_atom_mapping), list(library.ids)
+        )
+
     stamp = ProgressStamp(
         smiles_by_id=dict(zip(library.ids, library.smiles, strict=True)),
+        extra_by_id={compound_id: resolved_mapping.get(compound_id) for compound_id in library.ids},
         settings=settings_fingerprint(
             {
                 "engine": engine_name,
@@ -228,13 +240,20 @@ def run_dock(
                 max_batch_size=max_batch_size,
                 template_sdf=template_sdf,
                 core_atom_mapping=core_atom_mapping,
-                compound_ids=[compound_id for compound_id, _ in ligand_files.compounds],
+                # **元の化合物リストの ID**に結び付ける（前処理での除外より前）。
+                # 除外後の並びで結び付けると、落ちた化合物の分だけ位置がずれて
+                # 別の化合物に別の対応が当たる
+                compound_ids=list(library.ids),
             )
 
             # **1件（GPU ならバッチ）終わるたびに履歴へ書く。** 全件の完了を
             # 待ってから書くと、終了直前に中断したときにそれまでの完了分が
             # 次回の `--resume` で再計算される。追記だけなので壊れない。
             def record(outcome: DockOutcome) -> None:
+                # **ポーズも完了時点で移す。** 履歴に一時ファイルのパスを書くと、
+                # 再開したときにその行が消えた場所を指す（終了0のまま）
+                if dump_poses:
+                    outcome = _keep_poses([outcome], outdir / "poses")[0]
                 append_progress(progress_path, [outcome], stamp=stamp)
 
             outcomes = engine_impl.dock(request, on_progress=record)
@@ -242,9 +261,6 @@ def run_dock(
             engine_settings = engine_impl.describe()
             if dump_poses:
                 outcomes = _keep_poses(outcomes, outdir / "poses")
-                # ポーズの保存先が変わったので、その分だけ書き直す
-                # （同じ ID の後の行が前の行を上書きする）
-                append_progress(progress_path, outcomes, stamp=stamp)
 
     # 入力順に並べ直して書く（完了済みと今回の結果を合わせる）
     by_id = {o.compound_id: o for o in [*already_done, *outcomes]}

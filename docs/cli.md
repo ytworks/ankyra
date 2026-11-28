@@ -254,7 +254,7 @@ ankyra dock --engine {vina,unidock2} --pdb FILE --libpath FILE
 | `--exhaustiveness` / `--num-modes` / `--cpu-per-worker` | **独立した引数である。** 既存実装では1つにまとまっていた |
 | `--workers` | 同時に走らせるプロセス数（既定は物理コア数）。Vina のみ |
 | `--gpus` | `all`（既定）/ `0,1` のような番号 / 枚数の数値。Uni-Dock2 のみ |
-| `--batch-size` | `auto`（既定、実測して調整）か整数。Uni-Dock2 のみ |
+| `--batch-size` | `auto`（既定、実測して調整）か整数。**整数を指定するとその値が上限**になり、自動拡大しない（VRAM の見積りを超えないため）。Uni-Dock2 のみ |
 | `--template-sdf` | テンプレートドッキングの参照化合物（Uni-Dock2 のみ。Vina に渡すと終了コード2） |
 | `--core-atom-mapping` | 共通骨格の原子対応を手で指定する JSON（既定は自動） |
 | `--min-core-atoms` | 共通骨格とみなす最小の重原子数（既定は参照化合物の重原子数の半分、下限6） |
@@ -267,6 +267,11 @@ ankyra dock --engine {vina,unidock2} --pdb FILE --libpath FILE
 - `--gpus 0,1` → 0番と1番
 - `--gpus 2` → 先頭から2枚
 - `--gpus 0` → **0番**（「0枚」という指定は常に無意味なので、番号としか読めない）
+
+親プロセスに `CUDA_VISIBLE_DEVICES` が設定されている場合、**その範囲の中だけで
+解釈する**（`nvidia-smi` はこの環境変数を見ないので、絞らないと許可されていない
+GPU に計算を投げる）。UUID で指定されている場合も `nvidia-smi` に問い合わせて
+番号に直す。**解決できない指定は、全GPUに広げずに終了コード4で止める。**
 - `--gpus 0,` → 0番だけ（末尾のカンマで番号指定であることを明示できる）
 
 **テンプレートドッキングは、参照化合物を実行前に検証する。** 1分子だけか、
@@ -475,7 +480,9 @@ ankyra schema doctor     # 1つだけ
 |---|---|
 | `common` / `box` | 共通の引数、ボックスの指定 |
 | `doctor` / `run_manifest` | 環境検査の出力、実行の記録 |
-| `dock_result` / `al_result` / `prep_result` | 各コマンドの**結果**。正常終了と部分失敗で形は同じ（失敗の有無は `n_failed` と `failed` で見る） |
+| `dock_result` / `al_result` | ドッキングと能動学習の**結果**。正常終了と部分失敗で形は同じ（失敗の有無は `n_failed` と `failed` で見る） |
+| `prep_receptor_result` / `prep_ligands_result` | 前処理の結果 |
+| `dry_run_result` | `--dry-run` の結果。**本番とは別の形**（計算していないので `summary` も `failed` も無い） |
 | `dock_arguments` / `al_arguments` / `prep_receptor_arguments` / `prep_ligands_arguments` / `doctor_arguments` | 各コマンドが受け付ける**項目**。`--config` のファイルにも同じ名前で書ける |
 
 引数のスキーマは**コマンドの定義から自動生成する**。手で書いた一覧は引数を足した

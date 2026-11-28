@@ -95,17 +95,73 @@ def visible_device_mask() -> list[int] | None:
         return []
     entries = [item.strip() for item in stripped.split(",") if item.strip()]
     indices: list[int] = []
+    uuids: list[str] = []
     for entry in entries:
         try:
             indices.append(int(entry))
         except ValueError:
+            uuids.append(entry)
+    if uuids:
+        # UUID 指定（`GPU-abcdef12`）。`nvidia-smi` に問い合わせて番号に直す。
+        # **直せないものを「制限なし」として扱ってはいけない**（全GPUに広がる）。
+        resolved = _indices_for_uuids(uuids)
+        if resolved is None:
+            raise EnvironmentNotReady(
+                ErrorCode.NO_GPU,
+                f"CUDA_VISIBLE_DEVICES の指定を GPU の番号に解決できない: {raw}",
+                "許可されていない GPU に計算を投げないため、ここで止める。"
+                "番号（例 CUDA_VISIBLE_DEVICES=0,1）で指定するか、"
+                "nvidia-smi が UUID を報告できる環境で実行すること",
+            )
+        indices.extend(resolved)
+    return sorted(set(indices))
+
+
+def _indices_for_uuids(uuids: list[str]) -> list[int] | None:
+    """GPU の UUID を番号に直す。1つでも解決できなければ ``None``。
+
+    `nvidia-smi` の UUID は `GPU-<完全なUUID>` 形式だが、
+    `CUDA_VISIBLE_DEVICES` には**先頭が一致する短縮形**を書ける。
+    そのため前方一致で照合し、一意に決まらないものは解決できないとみなす。
+    """
+    smi = shutil.which("nvidia-smi")
+    if smi is None:
+        return None
+    try:
+        completed = subprocess.run(
+            [smi, "--query-gpu=index,gpu_uuid", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    table: list[tuple[int, str]] = []
+    for line in completed.stdout.splitlines():
+        parts = [cell.strip() for cell in line.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            table.append((int(parts[0]), parts[1]))
+        except ValueError:
+            continue
+
+    found: list[int] = []
+    for wanted in uuids:
+        matches = [index for index, uuid in table if uuid.startswith(wanted)]
+        if len(matches) != 1:
             log.warning(
-                "CUDA_VISIBLE_DEVICES に番号でない指定（%s）があるので、番号での絞り込みはしない",
-                entry,
-                extra={"cuda_visible_devices": raw},
+                "CUDA_VISIBLE_DEVICES の %s を一意の GPU に解決できない（候補 %d 件）",
+                wanted,
+                len(matches),
+                extra={"uuid": wanted, "n_matches": len(matches)},
             )
             return None
-    return indices
+        found.append(matches[0])
+    return found
 
 
 def discover_gpus() -> list[GpuInfo]:
@@ -419,11 +475,19 @@ def run_batches(
     pending_lock = threading.Lock()
 
     def take_batch() -> list[tuple[str, Path]] | None:
-        """次に処理する分を取り出す。**その時点の** `suggest()` で刻む。"""
+        """次に処理する分を取り出す。
+
+        自動（`--batch-size auto`）なら**その時点の** `suggest()` で刻む。
+        整数で指定された場合は**その値を上限**として守る。利用者が VRAM の
+        使用量を見積もって指定した値を自動拡大で超えてはいけない
+        （`--batch-size 2` で 8件を流したとき `[2, 3, 3]` になっていた）。
+        """
         with pending_lock:
             if not pending:
                 return None
-            take = max(1, active.suggest())
+            take = max(
+                1, active.suggest() if batch_size is None else min(batch_size, active.suggest())
+            )
             batch = pending[:take]
             del pending[:take]
             return batch
@@ -443,7 +507,14 @@ def run_batches(
                 return
             outcomes = _dock_with_retry(batch, dock=dock, workdir=gpu_dir, gpu=gpu, tuner=active)
             # **掃除より先に**移す
-            outcomes = _relocate_poses(outcomes, poses_dir)
+            outcomes = _relocate_poses(
+                outcomes,
+                poses_dir,
+                # そのバッチの化合物から決まる札。ワーカの作業ディレクトリは
+                # 使い回され出力名も毎回同じなので、元のパスから名前を作ると
+                # 次のバッチが前のバッチのファイルを上書きする
+                label=_short_digest("|".join(compound_id for compound_id, _ in batch)),
+            )
             with results_lock:
                 results.extend(outcomes)
                 # **このバッチの分を、全件の完了を待たずに知らせる。**
@@ -471,33 +542,55 @@ def run_batches(
     return results
 
 
-def _relocate_poses(outcomes: list[DockOutcome], poses_dir: Path) -> list[DockOutcome]:
+def _relocate_poses(
+    outcomes: list[DockOutcome], poses_dir: Path, *, label: str
+) -> list[DockOutcome]:
     """ポーズファイルをワーカの作業ディレクトリから、掃除されない場所へ移す。
 
     ワーカの作業ディレクトリは実行の最後にまとめて消すので、そこに置いたままだと
     呼び出し側（`--is-dump` の保存処理）が触る前に消える。
 
-    移し先の名前は化合物 ID から作る。バッチが分かれても名前が衝突しない
-    （`source.name` のままにすると、別のバッチの同名ファイルが上書きし合う）。
+    移し先の名前は**そのバッチ**を表す札から作る。
     """
     from dataclasses import replace
 
     from ankyra.prep.ligand import safe_filename
 
+    # **同じファイルを指す結果が複数ある。** Uni-Dock2 は1バッチの全化合物の
+    # ポーズを1つの SDF に書くので、先頭の化合物で move すると後続の
+    # `pose_path` が消えたファイルを指す（8件で残ったのは3件だった）。
+    # 1つの元ファイルは**1回だけ**移し、それを指していた結果すべてを付け替える。
     moved: list[DockOutcome] = []
+    relocated: dict[str, str] = {}
     for outcome in outcomes:
         if outcome.pose_path is None:
             moved.append(outcome)
             continue
-        source = Path(outcome.pose_path)
+        source_key = str(Path(outcome.pose_path))
+        if source_key in relocated:
+            moved.append(replace(outcome, pose_path=relocated[source_key]))
+            continue
+        source = Path(source_key)
         if not source.is_file():
             moved.append(replace(outcome, pose_path=None))
             continue
         poses_dir.mkdir(parents=True, exist_ok=True)
-        target = poses_dir / f"{safe_filename(outcome.compound_id)}{source.suffix}"
+        # 名前は**そのバッチを表す札**から作る。バッチで共有しているので
+        # 化合物 ID からは決まらず、元のパスからも決まらない
+        # （ワーカの作業ディレクトリは使い回され、出力名も毎回同じなので、
+        #   元のパスを使うと次のバッチが前のバッチのファイルを上書きする）
+        target = poses_dir / f"{safe_filename(source.stem)}_{label}{source.suffix}"
         shutil.move(str(source), target)
+        relocated[source_key] = str(target)
         moved.append(replace(outcome, pose_path=str(target)))
     return moved
+
+
+def _short_digest(text: str) -> str:
+    """名前の衝突を避けるための短いハッシュ。"""
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
 
 def _dock_with_retry(

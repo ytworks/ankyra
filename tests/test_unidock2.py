@@ -259,11 +259,17 @@ def fake_three_gpus(monkeypatch: pytest.MonkeyPatch, *, allowed: str | None = No
     import subprocess
 
     lines = "\n".join(f"{index}, FakeGPU, 81920" for index in range(3))
+    uuids = "\n".join(f"{index}, GPU-0000-{index:04d}" for index in range(3))
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/nvidia-smi")
     monkeypatch.setattr(
         subprocess,
         "run",
-        lambda *a, **k: subprocess.CompletedProcess(args=[], returncode=0, stdout=lines, stderr=""),
+        lambda command, *a, **k: subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=(uuids if "gpu_uuid" in " ".join(map(str, command)) else lines),
+            stderr="",
+        ),
     )
     if allowed is None:
         monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)

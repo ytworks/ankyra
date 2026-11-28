@@ -100,6 +100,8 @@ class ALState:
     chart_rows: list[ChartRow] = field(default_factory=list)
     #: 初期化合物リストの件数（1サイクル目の件数に効く）。
     n_initial_library: int = 0
+    #: 前処理や共通骨格で落ちた化合物。**再開後も件数を保つため状態に持つ。**
+    excluded: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def n_lib_total(self) -> int:

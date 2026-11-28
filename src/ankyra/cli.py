@@ -18,7 +18,7 @@ from typing import IO, Any, Final
 
 from ankyra import PROGRAM_NAME, __version__
 from ankyra.al.arguments import add_al_arguments
-from ankyra.config import dumps_json, get_schema, load_config_file
+from ankyra.config import DEFAULT_ENGINE, dumps_json, get_schema, load_config_file
 from ankyra.errors import AnkyraError, ErrorCode, ExitCode, UsageError, emit_error
 from ankyra.logging_setup import configure_logging, get_logger
 from ankyra.manifest import utc_now
@@ -75,7 +75,7 @@ def _common_options() -> _Parser:
         dest="seed",
         type=int,
         default=None,
-        help="乱数シード",
+        help="乱数シード（**0 は避けること**: Vina は seed 0 で自動シードを使うため再現しない）",
     )
     return parent
 
@@ -242,7 +242,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--sf-name",
         "--sf_name",
         dest="engine",
-        default="vina",
+        default=DEFAULT_ENGINE,
         help="vina か unidock2（unidock は unidock2 の別名）",
     )
     dock.add_argument("--pdb", metavar="FILE", help="受容体の PDB")
@@ -432,6 +432,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="実行せず、解決後の設定と対象件数を出す",
     )
     al.add_argument(
+        "--min-core-atoms",
+        "--min_core_atoms",
+        dest="min_core_atoms",
+        type=int,
+        default=None,
+        metavar="N",
+        help="共通骨格とみなす最小の重原子数（既定は参照化合物の重原子数の半分、下限6）",
+    )
+    al.add_argument(
         "--resume",
         dest="resume",
         action="store_true",
@@ -527,6 +536,7 @@ def _handle_al(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
         quiet=bool(getattr(args, "json_output", False)),
         dry_run=bool(args.dry_run),
         resume=bool(args.resume),
+        min_core_atoms=args.min_core_atoms,
     )
     _write_result(result, args, stdout)
     return result.exit_code
@@ -676,11 +686,94 @@ def configurable_keys(args: argparse.Namespace) -> set[str]:
     return {key for key in vars(args) if key not in NON_CONFIGURABLE}
 
 
-def apply_config_file(args: argparse.Namespace) -> None:
-    """``--config`` の内容を引数に合成する。
+def _walk_actions(parser: argparse.ArgumentParser) -> list[argparse.Action]:
+    """サブコマンドを含めて、すべての引数の定義を集める。"""
+    collected: list[argparse.Action] = []
+    for action in parser._actions:
+        collected.append(action)
+        if isinstance(action, argparse._SubParsersAction):
+            for sub in action.choices.values():
+                collected.extend(_walk_actions(sub))
+    return collected
 
-    **コマンドラインで明示した値が勝つ。** 引数の既定値はすべて ``None`` にして
-    あるので、``None`` を「指定されていない」として扱える（docs/cli.md §2）。
+
+def explicit_cli_keys(argv: Sequence[str] | None) -> set[str]:
+    """**コマンドラインで実際に渡された**項目の名前を返す。
+
+    「指定されていない」を既定値が ``None`` かどうかで判定してはいけない。
+    ``--engine`` のように既定値を持つ引数では、ファイルに書いた値が
+    黙って既定値に負ける（`engine: unidock2` と書いても `vina` で走っていた）。
+
+    そこで既定値を一切入れない parser でもう一度解析し、**現れた項目だけ**を
+    「明示された」とみなす。argparse の ``SUPPRESS`` は、渡されなかった引数を
+    名前空間に入れない。
+    """
+    probe = build_parser()
+    for action in _walk_actions(probe):
+        action.default = argparse.SUPPRESS
+    try:
+        parsed = probe.parse_args(list(argv) if argv is not None else None)
+    except SystemExit:  # pragma: no cover - 本番の解析が先に失敗する
+        return set()
+    return set(vars(parsed))
+
+
+def _coerce(value: Any, action: argparse.Action, key: str, path: str) -> Any:
+    """設定ファイルの値を、その引数の型に合わせて検証する。
+
+    検証しないと `exhaustiveness: bad` が終了0で通り、あとで分かりにくい形で
+    失敗する（整数のはずの場所に文字列が入ったまま計算に進む）。
+    """
+
+    def fail(detail: str) -> UsageError:
+        return UsageError(
+            ErrorCode.INVALID_CONFIG_FILE,
+            f"設定ファイルの {key} が正しくない（{path}）: {detail}",
+            f"{key} は {action.help or 'この引数の説明を参照'}",
+        )
+
+    if isinstance(action, argparse._StoreTrueAction | argparse._StoreFalseAction):
+        if not isinstance(value, bool):
+            raise fail(f"真偽値が必要だが {value!r} だった")
+        return value
+
+    converter = action.type if callable(action.type) else None
+
+    def one(item: Any) -> Any:
+        if converter is None:
+            return item
+        if isinstance(item, bool):
+            raise fail(f"{item!r} は数や文字列として読めない")
+        try:
+            return converter(item)
+        except (TypeError, ValueError) as error:
+            raise fail(f"{item!r} を変換できない（{error}）") from error
+
+    if action.nargs in (None, "?"):
+        converted = one(value)
+    else:
+        if not isinstance(value, list):
+            raise fail(f"一覧が必要だが {value!r} だった")
+        converted = [one(item) for item in value]
+        if isinstance(action.nargs, int) and len(converted) != action.nargs:
+            raise fail(f"{action.nargs} 個必要だが {len(converted)} 個だった")
+
+    if action.choices:
+        values = converted if isinstance(converted, list) else [converted]
+        for item in values:
+            if item not in action.choices:
+                raise fail(
+                    f"{item!r} は使えない（使えるのは {', '.join(map(str, action.choices))}）"
+                )
+    return converted
+
+
+def apply_config_file(args: argparse.Namespace, *, argv: Sequence[str] | None = None) -> None:
+    """``--config`` の内容を引数に合成する（docs/cli.md §2）。
+
+    優先順位は **既定値 → ファイル → コマンドラインで明示した値**。
+    「明示した値」は :func:`explicit_cli_keys` で判定する（既定値の有無に
+    依存しない）。値は各引数の型・選択肢・個数で検証する。
 
     知らないキーは**黙って無視せずエラーにする**（§2.1）。Uni-Dock2 が未知の
     YAML キーを無言で捨てて箱が既定値で走る、という落とし穴を踏んだので、
@@ -698,11 +791,16 @@ def apply_config_file(args: argparse.Namespace) -> None:
             f"設定ファイルに知らない項目がある: {', '.join(unknown)}",
             f"このコマンドで使える項目: {', '.join(sorted(allowed))}",
         )
+
+    explicit = explicit_cli_keys(argv)
+    actions = {action.dest: action for action in _walk_actions(build_parser())}
     applied: list[str] = []
     for key, value in file_values.items():
-        if getattr(args, key, None) is None:
-            setattr(args, key, value)
-            applied.append(key)
+        if key in explicit:
+            continue  # コマンドラインで明示された値が勝つ
+        action = actions.get(key)
+        setattr(args, key, _coerce(value, action, key, str(path)) if action else value)
+        applied.append(key)
     if applied:
         get_logger().debug(
             "設定ファイルから %d 項目を使った: %s",
@@ -729,6 +827,9 @@ def require_values(args: argparse.Namespace) -> None:
             f"コマンドラインで {flags} を渡すか、--config のファイルに書くこと",
         )
 
+
+#: 出力先の引数が省略されたときの既定。**処理側の既定に合わせる。**
+MANIFEST_DIR_DEFAULT: Final = {"resultpath": ".", "outdir": "."}
 
 #: 入力ファイルとして記録する引数。内容のハッシュをマニフェストに残す。
 MANIFEST_INPUT_ATTRS: Final = (
@@ -757,9 +858,10 @@ def write_run_manifest(
     attribute = getattr(args, "manifest_dir_attr", None)
     if attribute is None or getattr(args, "dry_run", False):
         return
-    directory = getattr(args, attribute, None)
-    if not directory:
-        return
+    # **解決後の出力先を使う。** 生の argparse 値は指定されなければ None なので、
+    # `--resultpath` を省略した実行では記録が書かれていなかった
+    # （処理側の既定はカレントディレクトリ）。
+    directory = getattr(args, attribute, None) or MANIFEST_DIR_DEFAULT[attribute]
 
     from ankyra.manifest import start_manifest, write_manifest
 
@@ -793,9 +895,14 @@ def write_run_manifest(
 
 def _engine_versions(args: argparse.Namespace) -> dict[str, str | None]:
     """使ったエンジンの版だけを調べる。使っていないエンジンは見ない。"""
+    # **解決後のエンジンを使う。** 生の argparse 値は省略時 None なので、
+    # 既定の Vina で走った実行の記録が `engines: {}` になっていた。
     name = getattr(args, "engine", None) or getattr(args, "sf_name", None)
     if name is None:
-        return {}
+        # どちらの引数も持つコマンドでなければ記録しない
+        if not hasattr(args, "engine") and not hasattr(args, "sf_name"):
+            return {}
+        name = DEFAULT_ENGINE
     from ankyra.config import normalize_engine
 
     try:
@@ -846,7 +953,7 @@ def main(argv: Sequence[str] | None = None, *, stdout: IO[str] | None = None) ->
     try:
         # 設定ファイルを**入力の検証より前に**合成する（docs/cli.md §2）。
         # 既定値 → ファイル → 明示したコマンドライン引数、の順。
-        apply_config_file(args)
+        apply_config_file(args, argv=argv)
         require_values(args)
         code = int(handler(args, out))
         write_run_manifest(args, started_at=started_at, exit_code=code, argv=argv)

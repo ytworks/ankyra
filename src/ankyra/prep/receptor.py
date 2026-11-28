@@ -288,6 +288,17 @@ def prepare_receptor(
         # 前処理すると両方が同じファイルに書き、先に置いた内容が失われていた
         # （戻り値も両方が後者を指す）。入力の名前を引き継ぐ。
         final = (outdir_override or source.parent) / prepared_filename(source, fmt)
+        # **既存のファイルを黙って置き換えない。** `--force` を付けずに
+        # `alpha.prepared.pdbqt` が既にある状態で走らせると、前の内容が失われていた。
+        # 置き換えてよいのは、利用者が明示的にそう言った場合だけ。
+        if final.exists() and not force:
+            raise InputError(
+                ErrorCode.INVALID_ARGUMENT,
+                f"保存先が既にある: {final}",
+                "上書きしてよいなら --force を付けること。"
+                "残したいなら既存のファイルを移すか、--no-cache を外して"
+                "キャッシュ（~/.cache/ankyra）に置くこと",
+            )
         shutil.copyfile(produced, final)
         return PreparedReceptor(path=final, format=fmt, source=source, tool=tool, from_cache=False)
 

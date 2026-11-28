@@ -141,6 +141,8 @@ def save_state(
         "docked": [_compound_to_record(item) for item in state.docked],
         "undocked": [_compound_to_record(item) for item in state.undocked],
         "failures": failures or [],
+        # 前処理や共通骨格で落ちた分。再開後も失敗の件数を保つ
+        "excluded": list(state.excluded),
     }
     with atomic_write(target) as handle:
         handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
@@ -209,6 +211,7 @@ def load_state(
         undocked=[_record_to_compound(item, featurize=featurize) for item in payload["undocked"]],
         chart_rows=[ChartRow(**row) for row in payload["chart_rows"]],
         n_initial_library=int(payload["n_initial_library"]),
+        excluded=list(payload.get("excluded", [])),
     )
     log.info(
         "サイクル %d まで完了した状態から再開する（計算済み %d 件 / 未計算 %d 件）",

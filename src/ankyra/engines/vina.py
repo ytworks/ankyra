@@ -301,6 +301,8 @@ class VinaEngine:
     name: str = "vina"
     #: 実際に立てたワーカ数。``dock()`` が記録する。
     used_workers: int | None = None
+    #: エンジンに渡したシード。``dock()`` が記録する。
+    used_seed: int | None = None
 
     def describe(self) -> dict[str, Any]:
         """解決後の設定。``--json`` の出力に載せる。"""
@@ -310,6 +312,11 @@ class VinaEngine:
             "num_modes": self.settings.num_modes,
             "cpu_per_worker": self.settings.cpu_per_worker,
             "workers": self.used_workers if self.used_workers is not None else self.workers,
+            "seed": self.used_seed,
+            # **Vina 1.2.7 は seed == 0 のとき内部で auto_seed() を呼ぶ。**
+            # 0 をそのまま渡す方針なので（利用者の指定を書き換えない）、
+            # 「この実行は再現しない」ことを機械が読める形で出す
+            "seed_is_auto": self.used_seed == 0,
         }
 
     def dock(
@@ -346,6 +353,12 @@ class VinaEngine:
         # 実際に何並列で走ったのかを出力の JSON に載せられない。
         # （同じ式を `map_unordered` 側も持っているが、確定済みの値を渡すので
         #   そちらの計算は何もしない）
+        self.used_seed = request.seed
+        if request.seed == 0:
+            log.warning(
+                "--seed 0 は Vina では再現しない（seed == 0 のとき auto_seed() が呼ばれる）。"
+                "再現させたいなら 0 以外の整数を指定すること"
+            )
         requested = self.workers if self.workers is not None else default_workers()
         self.used_workers = max(1, min(requested, len(tasks)))
         outcomes = map_unordered(dock_one, tasks, workers=self.used_workers, on_result=on_progress)

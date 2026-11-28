@@ -34,10 +34,36 @@ def test_mask_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> N
     assert visible_device_mask() is None, "未設定は制限なし"
 
 
-def test_uuid_mask_does_not_filter_by_index(monkeypatch: pytest.MonkeyPatch) -> None:
-    """UUID 指定は番号に落とせないので、番号での絞り込みはしない。"""
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-abcdef12")
-    assert visible_device_mask() is None
+def test_uuid_mask_is_resolved_against_the_devices(monkeypatch: pytest.MonkeyPatch) -> None:
+    """**UUID の親マスクも番号に直して尊重する。**
+
+    以前は「番号に落とせないので絞り込まない」（`None`）としていたが、それだと
+    `CUDA_VISIBLE_DEVICES=GPU-abcdef12` のとき `--gpus all` が全GPUに広がり、
+    許可されていない GPU に計算を投げていた（整数マスクと同じ越境）。
+    `nvidia-smi` に UUID を問い合わせて番号に直す。
+    """
+    fake_nvidia_smi(monkeypatch, count=3)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-00000000-0000-0000-0000-000000000001")
+    assert visible_device_mask() == [1]
+    # 短縮形（先頭一致）も使える
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-00000000-0000-0000-0000-000000000002")
+    assert visible_device_mask() == [2]
+    from ankyra.parallel.gpu import resolve_gpus
+
+    assert resolve_gpus("all") == [2], "--gpus all が許可された1枚だけを選ぶ"
+
+
+def test_unresolvable_mask_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """**解決できないマスクを「制限なし」に広げない。**
+
+    広げると他の利用者の GPU に計算を投げる。ここで止めるほうが安全である。
+    """
+    from ankyra.errors import EnvironmentNotReady
+
+    fake_nvidia_smi(monkeypatch, count=3)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-does-not-exist")
+    with pytest.raises(EnvironmentNotReady):
+        visible_device_mask()
 
 
 def fake_nvidia_smi(monkeypatch: pytest.MonkeyPatch, count: int) -> None:
@@ -45,11 +71,17 @@ def fake_nvidia_smi(monkeypatch: pytest.MonkeyPatch, count: int) -> None:
     import shutil
     import subprocess
 
-    lines = "\n".join(f"{index}, FakeGPU, 81920" for index in range(count))
+    info = "\n".join(f"{index}, FakeGPU, 81920" for index in range(count))
+    uuids = "\n".join(
+        f"{index}, GPU-00000000-0000-0000-0000-{index:012d}" for index in range(count)
+    )
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/nvidia-smi")
 
-    def fake_run(*_: Any, **__: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(args=[], returncode=0, stdout=lines + "\n", stderr="")
+    def fake_run(command: Any, *_: Any, **__: Any) -> subprocess.CompletedProcess[str]:
+        # 問い合わせの種類で返す内容を変える（本物と同じ形にする）
+        query = " ".join(str(part) for part in command)
+        body = uuids if "gpu_uuid" in query else info
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout=body + "\n", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
@@ -242,3 +274,67 @@ def test_template_with_vina_is_refused_for_both_commands() -> None:
     check_template_engine("unidock2", template_sdf="ref.sdf")
     # テンプレートを使わないなら Vina でも通る
     check_template_engine("vina", template_sdf=None)
+
+
+def test_a_pose_file_shared_by_a_batch_is_kept_for_every_compound(tmp_path: Path) -> None:
+    """**1バッチの全化合物が同じ SDF を指す場合でも、全件のポーズが残る。**
+
+    Uni-Dock2 は1回の呼び出しの全化合物のポーズを1つの SDF に書く。
+    以前は先頭の化合物でそのファイルを move していたので、後続の
+    `pose_path` が消えたファイルを指していた（8件で残ったのは3件）。
+    """
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    compounds = make_compounds(8, tmp_path)
+
+    def dock(batch: list[tuple[str, Path]], where: Path, gpu: int) -> list[DockOutcome]:
+        where.mkdir(parents=True, exist_ok=True)
+        # **バッチで1つ**の SDF に全化合物を書く（本物と同じ形）
+        shared = where / "unidock2_pose.sdf"
+        shared.write_text("".join(f"{cid}\n" for cid, _ in batch), encoding="utf-8")
+        return [DockOutcome(compound_id=cid, score=-5.0, pose_path=str(shared)) for cid, _ in batch]
+
+    outcomes = run_batches(
+        compounds,
+        dock=dock,
+        workdir=workdir,
+        gpus=[0],
+        batch_size=3,
+        tuner=BatchTuner(initial=3, cache_path=tmp_path / "tune.json"),
+    )
+    assert len(outcomes) == 8
+    missing = [
+        o.compound_id for o in outcomes if o.pose_path is None or not Path(o.pose_path).is_file()
+    ]
+    assert not missing, f"ポーズが残っていない: {missing}"
+    # 同じバッチの化合物は同じファイルを指し、その中に自分の名前がある
+    for outcome in outcomes:
+        assert outcome.pose_path is not None
+        assert outcome.compound_id in Path(outcome.pose_path).read_text(encoding="utf-8")
+
+
+def test_explicit_batch_size_is_an_upper_bound(tmp_path: Path) -> None:
+    """**整数で指定した投入件数を自動拡大で超えない。**
+
+    利用者が VRAM の使用量を見積もって `--batch-size 2` と書いたのに
+    `[2, 3, 3]` と増えていた。自動拡大は `auto` のときだけにする。
+    """
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    compounds = make_compounds(8, tmp_path)
+    sizes: list[int] = []
+
+    def dock(batch: list[tuple[str, Path]], where: Path, gpu: int) -> list[DockOutcome]:
+        sizes.append(len(batch))
+        return [DockOutcome(compound_id=cid, score=-5.0) for cid, _ in batch]
+
+    run_batches(
+        compounds,
+        dock=dock,
+        workdir=workdir,
+        gpus=[0],
+        batch_size=2,
+        tuner=BatchTuner(initial=2, cache_path=tmp_path / "tune.json"),
+    )
+    assert sum(sizes) == 8
+    assert max(sizes) <= 2, f"指定した 2 件を超えている: {sizes}"

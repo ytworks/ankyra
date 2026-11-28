@@ -17,7 +17,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Final
 
 import numpy as np
 
@@ -48,18 +48,46 @@ def fake_dock(compounds: Sequence[Compound]) -> dict[str, float]:
     return {compound["ID"]: fake_score(compound["SMILES"]) for compound in compounds}
 
 
+#: 整数で計算するときの分母。2の冪なので float に直しても丸めが起きない。
+SCALE: Final = 1 << 20
+
+
 @dataclass
 class FakeFoldModel:
     """偽の fold モデル。フィンガープリントの重み付き和を返すだけ。
 
+    **計算は整数で行う。** 以前は numpy の ``@``（BLAS の行列積）を使っていたが、
+    行列積の縮約順序は CPU・スレッド数・プラットフォームで変わるため、
+    **同じ入力でも下位ビットが揺れる**。偽のモデルを使うゴールデンテストでも
+    macOS arm64 と Linux x86_64 で2サイクル目の選択順が入れ替わり、
+    同じ HEAD の CI でも合否が分かれていた。
+
+    そこで重みと予測を整数で持ち、最後に2の冪で割って float にする。
+    こうすると丸めが一切起きないので、**どの機械でもビット単位で同じ値**になる。
+
     **モジュールの最上位にあるので pickle できる。**
     """
 
-    weights: Any
-    offset: float
+    #: 整数の重み（各ビットにつき1つ）。
+    weights: list[int]
+    #: 整数の切片。
+    offset: int
+    #: 整数から float に直すときの分母（2の冪）。
+    denominator: int = SCALE
+    #: 重みを割る数（立っているビット数の目安）。
+    divisor: int = 1
 
     def predict(self, data: Any) -> Any:
-        return self.offset + np.asarray(data, dtype=np.float64) @ self.weights
+        rows = np.asarray(data)
+        values: list[float] = []
+        for row in rows:
+            total = self.offset
+            # **足す順序を固定する。** ビットの番号順に、整数で足す
+            for index, value in enumerate(row):
+                if value:
+                    total += self.weights[index] // self.divisor
+            values.append(total / self.denominator)
+        return np.array(values, dtype=np.float64)
 
 
 @dataclass
@@ -69,24 +97,37 @@ class FakeFoldTrainer:
     **差し替えるのは fold の学習だけである。** ``train_test_split``、
     ``KFold(n_splits=3)``、平均と標準偏差、pickle の形はすべて本番と同じ経路を通る。
     そこが仕様の要だからである。
+
+    計算は整数で行う（:class:`FakeFoldModel` の説明を参照）。
     """
 
     name: str = "fake-linear"
 
     def train_fold(self, x_fit: Any, y_fit: Any, x_valid: Any, y_valid: Any) -> FakeFoldModel:
-        features = np.asarray(x_fit, dtype=np.float64)
+        features = np.asarray(x_fit)
         targets = np.asarray(y_fit, dtype=np.float64)
-        if features.size == 0:
-            return FakeFoldModel(weights=np.zeros(features.shape[1]), offset=0.0)
+        n_bits = int(features.shape[1]) if features.ndim == 2 else 0
+        if features.size == 0 or n_bits == 0:
+            return FakeFoldModel(weights=[0] * max(n_bits, 1), offset=0)
+
+        # 目的値を整数に写す（2の冪倍して丸める）。以降は整数だけで計算する
+        scaled = [round(float(value) * SCALE) for value in targets]
+
         # 各ビットの「立っている化合物の平均スコア」を重みにする。
-        # 決定的で、fold ごとに違う値になり、fold 数が結果に効くことも確かめられる。
-        counts = features.sum(axis=0)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            weights = np.where(counts > 0, (features.T @ targets) / np.maximum(counts, 1), 0.0)
-        offset = float(targets.mean())
+        # fold ごとに違う値になり、fold 数が結果に効くことも確かめられる。
+        sums = [0] * n_bits
+        counts = [0] * n_bits
+        for row_index in range(int(features.shape[0])):
+            row = features[row_index]
+            for bit in range(n_bits):
+                if row[bit]:
+                    sums[bit] += scaled[row_index]
+                    counts[bit] += 1
+        weights = [sums[bit] // max(counts[bit], 1) for bit in range(n_bits)]
+        offset = sum(scaled) // len(scaled)
         # 重みをそのまま足すと値域が大きくなるので、立っているビット数で割る
-        scale = float(max(1.0, counts.mean()))
-        return FakeFoldModel(weights=weights / (len(weights) * scale), offset=offset)
+        mean_count = max(1, sum(counts) // n_bits)
+        return FakeFoldModel(weights=weights, offset=offset, divisor=n_bits * mean_count)
 
 
 def fake_surrogate_factory() -> EnsembleSurrogate:

@@ -134,26 +134,49 @@ class AlResult(ResultModel):
     cycles: list[CycleResult]
 
 
-class PrepResult(ResultModel):
-    """``ankyra prep receptor`` / ``ankyra prep ligands`` の出力。
+class PrepReceptorResult(ResultModel):
+    """``ankyra prep receptor`` の出力。
 
-    2つのコマンドで共通の形にしてある（`receptor` か `output.paths` の
-    どちらが埋まるかが違う）。
+    必須項目を宣言する。何も必須にしないと空の ``{}`` まで適合してしまい、
+    呼び出し側の自己検査にならない。
     """
 
-    n_input: int | None = None
-    n_prepared: int | None = None
-    n_failed: int = 0
-    failed: list[FailedCompound] = Field(default_factory=list)
-    receptor: ReceptorInfo | None = None
-    output: dict[str, Any] = Field(default_factory=dict)
+    receptor: ReceptorInfo
+    n_targets: int
+
+
+class PrepLigandsResult(ResultModel):
+    """``ankyra prep ligands`` の出力。"""
+
+    n_input: int
+    n_prepared: int
+    n_failed: int
+    failed: list[FailedCompound]
+    output: dict[str, Any] = Field(description="`paths` は ID から書いたファイルへの対応")
+
+
+class DryRunResult(ResultModel):
+    """``--dry-run`` の出力。**本番の結果とは別の形である。**
+
+    計算していないので `summary` も `failed` も無い。代わりに解決後の設定と
+    対象件数、実行予定の外部コマンド、所要時間の見積りが入る。
+    形が違うものを同じスキーマで表すと、どちらでもない中間の形が通ってしまう。
+    """
+
+    dry_run: bool = Field(description="常に真")
+    settings: dict[str, Any] = Field(description="解決後の設定")
+    n_targets: int = Field(description="計算対象の件数")
+    planned_commands: list[list[str]] = Field(description="実行予定の外部コマンド")
+    estimated_seconds: float | None = Field(description="所要時間の見積り。分からなければ null")
 
 
 #: 結果のスキーマ。`ankyra schema <名前>` で出せる。
 RESULT_MODELS: Final[dict[str, type[BaseModel]]] = {
     "dock_result": DockResult,
     "al_result": AlResult,
-    "prep_result": PrepResult,
+    "prep_receptor_result": PrepReceptorResult,
+    "prep_ligands_result": PrepLigandsResult,
+    "dry_run_result": DryRunResult,
 }
 
 
@@ -212,8 +235,10 @@ __all__ = [
     "CycleResult",
     "DockResult",
     "DockSummary",
+    "DryRunResult",
     "FailedCompound",
-    "PrepResult",
+    "PrepLigandsResult",
+    "PrepReceptorResult",
     "ReceptorInfo",
     "SetStats",
     "arguments_schema",

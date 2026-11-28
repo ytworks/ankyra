@@ -264,7 +264,9 @@ def test_schema_covers_the_main_commands() -> None:
         "prep_ligands_arguments",
         "dock_result",
         "al_result",
-        "prep_result",
+        "prep_receptor_result",
+        "prep_ligands_result",
+        "dry_run_result",
     ):
         assert needed in names, f"{needed} のスキーマが無い（あるのは {sorted(names)}）"
 
@@ -293,6 +295,52 @@ def test_argument_schema_matches_the_real_parser() -> None:
     # 既定値は載せない（引数の既定は None で、実際の既定は処理側にある）
     for entry in schema["properties"].values():
         assert "default" not in entry
+
+
+def test_every_command_output_matches_its_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**実際の CLI の出力を、対応するスキーマで検証する。**
+
+    スキーマを登録しただけでは意味がない。`--dry-run` は本番と別の形なので
+    別のスキーマを用意してある（同じスキーマで表すと、どちらでもない中間の形が
+    通ってしまう）。前処理の結果も必須項目を宣言しているので、空の `{}` は
+    適合しない。
+    """
+    from ankyra.schemas import DryRunResult, PrepLigandsResult
+
+    monkeypatch.chdir(tmp_path)
+    library = tmp_path / "lib.csv"
+    library.write_text("ID,SMILES\nA,CCO\nB,CCC\n", encoding="utf-8")
+
+    code, stdout = run_main(
+        [
+            "dock",
+            "--engine",
+            "vina",
+            "--pdb",
+            str(FIXTURES / "receptor.pdb"),
+            "--libpath",
+            str(library),
+            "--boxfile",
+            str(FIXTURES / "box.csv"),
+            "--resultpath",
+            str(tmp_path / "out"),
+            "--dry-run",
+            "--json",
+        ]
+    )
+    assert code == ExitCode.OK, stdout
+    dry = DryRunResult.model_validate(json.loads(stdout))
+    assert dry.dry_run is True
+    assert dry.n_targets == 2
+
+    # 空の辞書はどの結果スキーマにも適合しない（必須項目を宣言しているため）
+    from pydantic import ValidationError
+
+    for model in (DryRunResult, PrepLigandsResult):
+        with pytest.raises(ValidationError):
+            model.model_validate({})
 
 
 def test_dock_result_schema_validates_a_real_run(

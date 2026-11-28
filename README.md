@@ -137,7 +137,7 @@ docker run --rm --gpus '"device=0,1"' -v "$PWD:/work" ankyra:gpu doctor --json
 含まれており（`PLAN.md` 3.3.3）、`-O` はそれを削除してしまう。
 
 能動学習は `numpy.random` のグローバル乱数状態を使う（`PLAN.md` 3.3.1 / 3.3.3）。
-`--seed` を指定すると**ドッキングのスコアは再現する**が、**予測値と、それに基づく
+`--seed` に **0 以外**を指定すると**ドッキングのスコアは再現する**（`--seed 0` は Vina が自動シードを使うため再現しない。出力の `engine_settings.seed_is_auto` で判別できる）が、**予測値と、それに基づく
 化合物の選択は再現しない。** Optuna の LightGBM Tuner が `optuna_seed` を固定しても
 決定的でないことを実測した（20回中5回、最大 0.073 kcal/mol の差）。
 パラメータチューニングの方式は変えない前提なので、これは仕様として明示している。

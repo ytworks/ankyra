@@ -18,7 +18,7 @@ import math
 from pathlib import Path
 from typing import Any, Final
 
-from ankyra.al.checkpoint import load_state, save_state
+from ankyra.al.checkpoint import load_state, save_state, state_path
 from ankyra.al.compound import Compound
 from ankyra.al.library import (
     Featurizer,
@@ -63,8 +63,15 @@ def _content_key(path: str | Path | None) -> str | None:
     return f"{target.name}:{file_sha256(target)[:16]}"
 
 
-def build_error_filter(*, embed_seed: int | None) -> ErrorFilter:
-    """エラー化合物の除去（PLAN.md 3.3.4）を選択に差し込む形にする。"""
+def build_error_filter(
+    *, embed_seed: int | None, excluded: list[dict[str, str]] | None = None
+) -> ErrorFilter:
+    """エラー化合物の除去（PLAN.md 3.3.4）を選択に差し込む形にする。
+
+    ``excluded`` を渡すと、**落とした化合物の ID と理由を積む**。
+    件数だけだと、全件が除外されても「失敗0件・終了0」に見えてしまう
+    （`A,[Zn+2]` だけのリストで実際にそうなっていた）。
+    """
     from ankyra.prep.ligand import remove_error_compounds
 
     def filter_compounds(library: list[Compound]) -> list[Compound]:
@@ -74,6 +81,8 @@ def build_error_filter(*, embed_seed: int | None) -> ErrorFilter:
             [(item["ID"], item["SMILES"]) for item in library], embed_seed=embed_seed
         )
         kept = {ligand.id for ligand in result.prepared}
+        if excluded is not None:
+            excluded.extend(item.to_dict() for item in result.dropped)
         return [item for item in library if item["ID"] in kept]
 
     return filter_compounds
@@ -92,7 +101,9 @@ def build_dock_function(
     seed: int | None,
     is_dump: bool,
     smiles_by_id: dict[str, str],
+    excluded: list[dict[str, str]],
     template_sdf: str | None = None,
+    min_core_atoms: int | None = None,
 ) -> Any:
     """ドッキングを行う関数を作る。
 
@@ -101,7 +112,12 @@ def build_dock_function(
     import tempfile
 
     from ankyra.engines.base import DockOutcome, DockRequest
-    from ankyra.engines.commands import RECEPTOR_FORMAT, _build_engine, _write_ligand_inputs
+    from ankyra.engines.commands import (
+        RECEPTOR_FORMAT,
+        _build_engine,
+        _keep_poses,
+        _write_ligand_inputs,
+    )
     from ankyra.io.results import (
         ProgressStamp,
         append_progress,
@@ -113,6 +129,18 @@ def build_dock_function(
     from ankyra.prep.receptor import prepare_receptor
 
     box = resolve_box(center=center, size=size, boxfile=boxfile)
+
+    # **テンプレートの検証と共通骨格の絞り込みを `dock` と同じにする。**
+    # ここで行っていなかったため、同じ参照 SDF と同じ化合物でも
+    # `dock` は共通骨格が足りない化合物を除外するのに、`al` はそれを
+    # エンジンまで渡して学習に使っていた（同じ入力で計算条件が違っていた）。
+    # 検証は受容体の変換（外部エンジンを呼ぶ）より前に行う。
+    reference = None
+    if template_sdf is not None:
+        from ankyra.prep.template import load_reference
+
+        reference = load_reference(template_sdf, box=box)
+
     receptor = prepare_receptor(pdb, fmt=RECEPTOR_FORMAT[engine], cache=PrepCache(kind="receptor"))
 
     # 化合物1件ごとのドッキング結果を残す。**サイクルの途中で中断しても、
@@ -157,6 +185,21 @@ def build_dock_function(
             prepared = remove_error_compounds(
                 [(item["ID"], item["SMILES"]) for item in todo], embed_seed=seed
             )
+            dropped: list[dict[str, str]] = [item.to_dict() for item in prepared.dropped]
+            if reference is not None:
+                from dataclasses import replace as _replace
+
+                from ankyra.prep.template import default_min_core_atoms, filter_by_common_core
+
+                threshold = (
+                    default_min_core_atoms(reference) if min_core_atoms is None else min_core_atoms
+                )
+                kept, dropped_by_core = filter_by_common_core(
+                    reference, prepared.prepared, min_core_atoms=threshold
+                )
+                prepared = _replace(prepared, prepared=kept)
+                dropped.extend(item.to_dict() for item in dropped_by_core)
+            excluded.extend(dropped)
             with tempfile.TemporaryDirectory(prefix="ankyra-al-") as work:
                 workdir = Path(work)
                 inputs = _write_ligand_inputs(engine, prepared.prepared, workdir)
@@ -171,6 +214,10 @@ def build_dock_function(
                 )
 
                 def record(outcome: DockOutcome) -> None:
+                    # **ポーズも完了時点で移す。** 履歴に一時ファイルのパスを
+                    # 書いてしまうと、再開したときに消えた場所を指す
+                    if is_dump:
+                        outcome = _keep_poses([outcome], Path(resultpath) / "poses")[0]
                     append_progress(progress_path, [outcome], stamp=stamp)
 
                 fresh = impl.dock(
@@ -186,10 +233,7 @@ def build_dock_function(
                     on_progress=record,
                 )
                 if is_dump:
-                    from ankyra.engines.commands import _keep_poses
-
                     fresh = _keep_poses(fresh, Path(resultpath) / "poses")
-                    append_progress(progress_path, fresh, stamp=stamp)
             outcomes.extend(fresh)
         return {o.compound_id: o.docking_value for o in outcomes}
 
@@ -210,6 +254,7 @@ def run_al(
     max_iter: int = 10,
     max_score_cutoff: float = 0.0,
     min_score_cutoff: float = -20.0,
+    min_core_atoms: int | None = None,
     debug: bool = False,
     degrees: int = 2,
     nbits: int = 2048,
@@ -279,6 +324,18 @@ def run_al(
         "template_sdf": _content_key(template_sdf),
         "seed": seed,
     }
+
+    if resume and not state_path(resultpath).is_file():
+        # **1サイクル目の途中で落ちた場合は状態ファイルがまだ無い。**
+        # そこで拒否すると、せっかく残っているドッキングの履歴が使えない。
+        # 最初から回しつつ、ドッキングは履歴から返す（`docking_progress.jsonl`）。
+        log.warning(
+            "状態ファイルが無いので最初のサイクルから始める"
+            "（完了済みのドッキングは履歴から使う）: %s",
+            state_path(resultpath),
+            extra={"state": str(state_path(resultpath))},
+        )
+        resume = False
 
     if resume:
         # 状態ファイルから戻す。化合物リストは読み直さない（状態ファイルが
@@ -373,6 +430,10 @@ def run_al(
         seed=seed,
         is_dump=is_dump,
         template_sdf=template_sdf,
+        min_core_atoms=min_core_atoms,
+        # 前処理や共通骨格で落ちた化合物をここに集めて、結果に出す
+        # 状態に直接積む。チェックポイントに入るので再開後も件数が残る
+        excluded=state.excluded,
         # 履歴の照合用。計算済みも未計算も含めた全化合物
         smiles_by_id={
             str(item["ID"]): str(item["SMILES"]) for item in [*state.docked, *state.undocked]
@@ -387,7 +448,8 @@ def run_al(
     deps = Deps(
         dock=dock,
         surrogate_factory=surrogate_factory,
-        error_filter=build_error_filter(embed_seed=seed),
+        # 落とした化合物の ID と理由を状態に積む（再開後も残り、結果に出る）
+        error_filter=build_error_filter(embed_seed=seed, excluded=state.excluded),
     )
 
     resumed_from_cycle = state.cycle if resume else None
@@ -411,12 +473,27 @@ def run_al(
     # （PLAN.md §4.4-5 の判断。これは維持する）。だが**終了コードを常に0にすると、
     # 成功したスコアが0件でも呼び出し側は次の工程に進んでしまう。**
     # 失敗した化合物を数え、1件でもあれば共通の部分失敗コード3を返す。
+    # 前処理や共通骨格で落ちた化合物は、エンジンに渡っていないので
+    # 「エンジンの失敗」として**二重に数えない**（理由が2つ並ぶと件数が合わない）
+    excluded_ids = {str(item.get("id", "")) for item in state.excluded}
     failed = [
         {"id": item["ID"], "reason": "engine_failed", "cycle_libname": item["Libname"]}
         for item in state.docked
-        if math.isnan(item["Docking"])
+        if math.isnan(item["Docking"]) and item["ID"] not in excluded_ids
     ]
-    n_scored = len(state.docked) - len(failed)
+    n_scored = len(state.docked) - len(failed) - len(excluded_ids & {c["ID"] for c in state.docked})
+    # **前処理や共通骨格で落ちた分も失敗として数える。** 計算に投げられなかった
+    # 化合物を数えないと、1件のライブラリが全件除外されても終了0・失敗0件に
+    # 見えてしまう（`A,[Zn+2]` だけのリストで実際にそうなっていた）。
+    # 同じ化合物が複数サイクルで落ちることは無いが、念のため ID で重複を除く。
+    seen_excluded: set[str] = set()
+    excluded_unique: list[dict[str, str]] = []
+    for item in state.excluded:
+        key = str(item.get("id", ""))
+        if key in seen_excluded:
+            continue
+        seen_excluded.add(key)
+        excluded_unique.append(item)
 
     return CommandResult(
         payload={
@@ -426,9 +503,9 @@ def run_al(
             # 実際にスコアが付いた件数。`n_docked` には失敗も入っているので
             # 「成功したか」はこちらで判断する
             "n_scored": n_scored,
-            "n_failed": len(failed) + len(unreadable),
-            # 読めなかった SMILES と、エンジンが失敗した化合物を分けて出す
-            "failed": [*unreadable, *failed],
+            "n_failed": len(failed) + len(unreadable) + len(excluded_unique),
+            # 読めなかった SMILES / 前処理や共通骨格で落ちた分 / エンジンの失敗
+            "failed": [*unreadable, *excluded_unique, *failed],
             "n_undocked": len(state.undocked),
             "n_initial_library": initial_count,
             "n_restart": restart_count,
@@ -452,7 +529,9 @@ def run_al(
                 for report in reports
             ],
         },
-        exit_code=ExitCode.OK if not (failed or unreadable) else ExitCode.PARTIAL,
+        exit_code=(
+            ExitCode.OK if not (failed or unreadable or excluded_unique) else ExitCode.PARTIAL
+        ),
     )
 
 

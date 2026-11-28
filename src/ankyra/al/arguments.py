@@ -15,6 +15,8 @@ import argparse
 from dataclasses import dataclass
 from typing import Any, Final, Literal
 
+from ankyra.config import DEFAULT_ENGINE
+
 ArgumentKind = Literal["str", "int", "float", "float3", "flag"]
 
 
@@ -86,7 +88,7 @@ AL_DEFAULTS: Final[dict[str, Any]] = {
     "degrees": 2,
     "nbits": 2048,
     "resultpath": ".",
-    "sf_name": "vina",
+    "sf_name": DEFAULT_ENGINE,
     "idcol": "ID",
     "is_dump": False,
 }

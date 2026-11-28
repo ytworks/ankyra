@@ -29,6 +29,10 @@ from ankyra.errors import ErrorCode, InputError, UsageError
 #: エンジン名。この2つだけ（PLAN.md 3.2）。
 EngineName = Literal["vina", "unidock2"]
 
+#: 既定のエンジン。**定義はここ1箇所。** CLI の引数の既定と、実行の記録に
+#: 残す「解決後のエンジン」の両方がこれを使う（別々に書くとずれる）。
+DEFAULT_ENGINE: Final[EngineName] = "vina"
+
 #: ``--sf-name`` / ``--engine`` の別名。``unidock`` は ``unidock2`` の別名。
 ENGINE_ALIASES: Final[dict[str, EngineName]] = {
     "vina": "vina",
@@ -344,6 +348,7 @@ def dumps_json(payload: Any) -> str:
 
 __all__ = [
     "ARGUMENT_SCHEMAS",
+    "DEFAULT_ENGINE",
     "ENGINE_ALIASES",
     "RETIRED_ENGINES",
     "BoxOptions",
