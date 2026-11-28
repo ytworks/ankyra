@@ -19,6 +19,8 @@ from typing import IO, Any
 from ankyra import PROGRAM_NAME, __version__
 from ankyra.config import dumps_json, get_schema
 from ankyra.errors import AnkyraError, ErrorCode, ExitCode, UsageError, emit_error
+from ankyra.logging_setup import configure_logging, get_logger
+from ankyra.threads import OMP_THREADS_VAR, configure_thread_limits
 
 
 class _Parser(argparse.ArgumentParser):
@@ -186,6 +188,25 @@ def main(argv: Sequence[str] | None = None, *, stdout: IO[str] | None = None) ->
     out = stdout if stdout is not None else sys.stdout
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    # ログを先に立てる。進捗・警告は標準エラー出力へ、--json のときは警告以上に絞る。
+    # 共通引数はサブコマンド側に付けているので、サブコマンド無しで呼ばれると
+    # これらの属性は存在しない。getattr で受ける。
+    configure_logging(
+        log_format=getattr(args, "log_format", None) or "text",
+        quiet=bool(getattr(args, "json_output", False)),
+    )
+    # LightGBM が OpenMP の既定（全コア）で桁違いに遅くなるのを避ける。
+    # モデルのパラメータは触らない（ankyra.threads の docstring に実測値がある）。
+    # LightGBM を import する前に設定する必要があるので、ここで行う。
+    configured_threads = configure_thread_limits()
+    if configured_threads is not None:
+        get_logger().debug(
+            "%s を %d に設定した",
+            OMP_THREADS_VAR,
+            configured_threads,
+            extra={"omp_num_threads": configured_threads},
+        )
 
     handler: Callable[[argparse.Namespace, IO[str]], ExitCode] | None = getattr(
         args, "handler", None
