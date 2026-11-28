@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# ツール類のキャッシュ
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# 本ツールの実行時出力（利用者の作業結果。リポジトリには入れない）
+*.pdbqt
+*.dms
+unidock2_pose.sdf
+run_manifest.json
+activelearning.log
+docked_library_iter_*.csv
+predicted_list.csv
+lgbm_model_*.pkl
+model_result_*.txt
+chart_*.csv
+
+# 例外: 試験用の小さな固定データとゴールデンファイルは追跡する
+!tests/fixtures/**
+!tests/golden/**
