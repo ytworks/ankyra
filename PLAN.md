@@ -62,6 +62,16 @@
 
 ### 1.3 Uni-Dock2（実測）
 
+> **【段階0での訂正】この節は main ブランチ（`VERSION` = 0.6.4.dev3）のソースを読んだ結果であり、
+> 実際にリリースされている 0.6.3 とは複数の点で異なることが実測で判明した。
+> 正は `docs/engines.md` §2 である。** 主な相違：サブコマンドは `docking` / `protein_prep` / `help`
+> の3つ（`prepare_ligands` は無い）。`docking` のCLI引数は `-r` `-l` `-lb` `-c` `-o` `-cf` だけで、
+> `--box_size` / `--seed` / `--gpu_device_id` / `--search_mode` / `--exhaustiveness` /
+> `--keep_workdir` / `--dump_config` はいずれも無い。YAML に `bias` / `bias_k` / `max_gpu_memory` /
+> `keep_workdir` は無く、代わりに `temp_dir_name` と `output_receptor_dms_file_name` がある。
+> なお「バッチ数の引数は存在しない」「`num_pose` が YAML 専用」「複数GPU非対応」「`compute_center`
+> 既定True」は 0.6.3 でも**そのとおり**だった。
+
 - 配布：conda チャンネル **`http://quetz.dp.tech:8088/get/baymax`**。**HTTPS は不可**（TLS ハンドシェイク失敗＝平文HTTPのみ）。linux-64 に `unidock*` が46パッケージ、チャンネル全体で70。
 - 最新は **0.6.3**（ビルド `cuda12_py310_2` / **`cuda13_py310_2`**、`.conda` 形式）。**全ビルドが py310 固定**。main ブランチの `VERSION` は `0.6.4.dev3`（未リリース）。repodata に各パッケージの sha256 がある。
 - 要件（README）：Linux x86_64 + NVIDIA GPU、**Python = 3.10**、CUDA >= 12.0。手動ビルドは CMake >= 3.27 + Pybind11。**pixi は README に記載なし**（指示書の想定と異なる）。
@@ -135,7 +145,7 @@
 | 4 | **CUDA 13 系**（unidock2 `cuda13_py310` + nvidia/cuda 13.x runtime ベース） | owner の決定。CUDA 12.0 向けビルドは sm_120 のコードを持たない可能性が高く、このホスト（Blackwell）で動かないおそれがある。指示書8章の「CUDA 12 系」からの逸脱はこの事実による |
 | 5 | Vina は**ビルド済みバイナリを subprocess で呼ぶ**。pip の python binding は使わない | 7.1 の「1化合物1プロセス、`--cpu 1`」設計と `doctor` の検査対象がバイナリであるため、2経路を持つ理由がない |
 | 6 | Uni-Dock2 は**常に YAML を全項目明示して書き出し `-cf` で渡す**（CLI フラグは使わない） | `num_pose`・テンプレート関連・`max_gpu_memory`・`compute_center` に CLI フラグが無い。「YAML に書かなかった項目は既定値」という仕様に対し、全項目明示が指示書5.2の要求 |
-| 7 | `max_gpu_memory` と `compute_center` を必ず明示設定する | `max_gpu_memory` 既定0はエンジン側が勝手にメモリ上限を決めるため本ツールのバッチ調整と干渉する。`compute_center`既定True は拘束モードで**ボックス中心を勝手に再計算する**ため、指定した中心が無視される危険がある |
+| 7 | ~~`max_gpu_memory` と~~ `compute_center` を必ず明示設定する。**【段階0で訂正】`max_gpu_memory` は 0.6.3 の Python 層に存在しないため設定できない**（エンジン層にはあるが `unidock2 docking` 経由では届かない）。GPUメモリは「1回に渡す化合物の件数」でしか制御できない | `compute_center` 既定True は拘束モードで**ボックス中心を勝手に再計算する**ため、指定した中心が無視される危険がある（0.6.3 でも既定Trueを確認） |
 | 8 | ゴールデンテストは**偽のモデル**で数値を固定。実モデル経路は別テストで検査 | owner の決定。Tuner の探索は版とスレッド数で数値が動くため、実モデルでの数値固定は「同じ環境以外では必ず失敗するテスト」になる |
 | 9 | 並列は標準ライブラリ（`ProcessPoolExecutor`）。`ray` は任意追加依存で `--executor {process,ray}` のみ用意 | 指示書6.1・7.1 |
 | 10 | **乱数は `numpy.random` のグローバル状態のまま**。`--seed` は `numpy.random.seed()` を呼ぶのみ。専用の乱数列に隔離しない | owner の決定。3.3.1/3.3.3 の `numpy.random.rand()` と 3.3.9-3 の「グローバル状態に依存する」に忠実。**引き換えに、実モデル経路（Optuna Tuner）を使う能動学習は `--seed` を固定しても全体が再現しない**（Tuner が引く回数が版やデータで変わり以降の選択がずれる）。6.2 に対する明示的な例外として `docs/cli.md` に書く |
@@ -264,7 +274,7 @@ docker/{Dockerfile,compose.yaml}
 
 | リスク | 対処 |
 |---|---|
-| **unidock2 が Blackwell (sm_120) で動かない** | 段階0の最初に実機で1化合物を流して確認する。cuda13 ビルドを選ぶ理由がこれ。動かなければ停止して相談（ソースビルドは CMake>=3.27 + CUDA toolkit が必要で、このホストに nvcc が無い） |
+| ~~unidock2 が Blackwell (sm_120) で動かない~~ → **【段階0で解消】** | 1STP＋ビオチン1件で確認し、`unidock2 0.6.3 cuda13_py310_2` が Blackwell で正常動作した（終了コード0、最良 -7.664 kcal/mol、682.7 ms、残留GPUプロセス無し）。`docs/engines.md` §2.9 |
 | **unidock2 の conda チャンネルが平文 HTTP のみ** | パッケージのファイル名と **sha256 を repodata から取って固定**し、取得後に検証する。Dockerfile にその値を書く。HTTPS が使えないという事実を `docs/engines.md` に明記 |
 | GitHub の Vina アセットに digest が無い | 段階0で自前計算した SHA256 を Dockerfile に固定し、取得時に検証 |
 | `compute_center` 既定 True が指定した中心を上書きする | YAML に全項目明示（判断7）。段階4/6でボックス中心が守られることを実測で確認 |
