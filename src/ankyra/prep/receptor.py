@@ -188,6 +188,21 @@ def _to_dms(pdb: Path, outdir: Path, *, timeout_s: float) -> tuple[Path, str]:
     return produced, "unidock2"
 
 
+def prepared_filename(source: Path, fmt: ReceptorFormat) -> str:
+    """キャッシュを使わないときの保存名。**入力ごとに決まる。**
+
+    以前は形式ごとの固定名（`receptor.pdbqt`）だったため、同じディレクトリの
+    `alpha.pdb` と `beta.pdb` を前処理すると両方が同じファイルに書き、
+    先に置いた内容が失われていた（戻り値も両方が後者を指す）。
+
+    `alpha.pdb` なら `alpha.prepared.pdbqt` にする。`.prepared` を挟むのは、
+    利用者が置いた `alpha.pdbqt` を壊さないためである（それ自体が入力になりうる）。
+    同じ入力を2回処理したら同じ名前に書くので、ファイルが増え続けることはない。
+    """
+    suffix = Path(_CACHE_FILENAME[fmt]).suffix
+    return f"{source.stem}.prepared{suffix}"
+
+
 def prepare_receptor(
     pdb: str | Path,
     *,
@@ -195,6 +210,7 @@ def prepare_receptor(
     cache: PrepCache | None = None,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     force: bool = False,
+    outdir_override: Path | None = None,
 ) -> PreparedReceptor:
     """受容体を ``fmt`` の形式にして返す。キャッシュがあれば使い回す。
 
@@ -204,6 +220,9 @@ def prepare_receptor(
         cache: 使うキャッシュ。``None`` なら毎回変換する。
         timeout_s: 外部コマンドを待つ上限。既定は1時間（判断14）。
         force: キャッシュを無視して作り直す。
+        outdir_override: キャッシュを使わないときの保存先。``None`` なら入力の隣。
+            ドッキングの中間ファイルは入力の隣ではなく実行の出力先に置くので、
+            呼ぶ側がここで指定する。
     """
     source = Path(pdb)
     if not source.is_file():
@@ -263,8 +282,12 @@ def prepare_receptor(
             return PreparedReceptor(
                 path=stored, format=fmt, source=source, tool=tool, from_cache=False
             )
-        # キャッシュを使わない場合は、一時ディレクトリが消える前に隣に残す
-        final = source.parent / _CACHE_FILENAME[fmt]
+        # キャッシュを使わない場合は、一時ディレクトリが消える前に残す。
+        # **入力ごとに別の名前にする。** 以前は入力の隣に `receptor.pdbqt` という
+        # 固定名で書いていたため、同じディレクトリの `alpha.pdb` と `beta.pdb` を
+        # 前処理すると両方が同じファイルに書き、先に置いた内容が失われていた
+        # （戻り値も両方が後者を指す）。入力の名前を引き継ぐ。
+        final = (outdir_override or source.parent) / prepared_filename(source, fmt)
         shutil.copyfile(produced, final)
         return PreparedReceptor(path=final, format=fmt, source=source, tool=tool, from_cache=False)
 
@@ -274,4 +297,5 @@ __all__ = [
     "PreparedReceptor",
     "ReceptorFormat",
     "prepare_receptor",
+    "prepared_filename",
 ]

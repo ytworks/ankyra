@@ -383,6 +383,10 @@ def run_al(
                     "n_dropped_by_error_filter": report.partition.n_dropped,
                     "trained": report.trained,
                     "training_failures": report.training_failures,
+                    "trials_per_fold": report.trials_per_fold,
+                    # 真なら探索が打ち切られた疑いがある。数値の出方が機械の
+                    # 速さに依存するので、再現性を判断する材料として出す
+                    "budget_fired": report.budget_fired,
                     "train": stats_to_dict(report.train_stats),
                     "test": stats_to_dict(report.test_stats),
                     "outputs": report.outputs,

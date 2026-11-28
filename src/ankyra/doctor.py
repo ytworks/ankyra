@@ -275,7 +275,9 @@ def check_unidock2() -> tuple[Check, Check]:
 def check_ligand_preparation() -> list[Check]:
     """配位子・受容体の PDBQT 化に使う道具。
 
-    Meeko を第一選択とし、無ければ Open Babel にフォールバックする。
+    **配位子は Meeko だけ、受容体は Meeko か Open Babel。**
+    `to_pdbqt()`（配位子）は Meeko を無条件に import するので、配位子側に
+    Open Babel のフォールバックは無い。能力判定をこれに合わせる。
     ADFRsuite の ``prepare_receptor`` は conda-forge に無いため任意扱い
     （docs/engines.md §3）。
     """
@@ -354,20 +356,29 @@ def check_ligand_preparation() -> list[Check]:
     # Vina は PDBQT しか受け取らないので、SMILES から計算するには
     # Meeko か Open Babel のどちらかが必ず必要。両方無ければ vina は使えない。
     # （Uni-Dock2 は SDF を受け取るのでこの検査は要らない）
+    # **実装に合わせる。** `prep/ligand.py` の `to_pdbqt()` は Meeko を無条件に
+    # import する。配位子側に Open Babel の経路は**無い**（受容体側にはある）。
+    # ここで `meeko or obabel` を可としていたため、Meeko が import できず
+    # Open Babel がある環境で `capabilities.vina=true` と答えたあと、
+    # 配位子の変換が全件失敗していた。能力判定は実装できていることだけを言う。
     checks.append(
         Check(
             name="ligand_prep",
-            status="ok" if (meeko_ok or obabel_ok) else "missing",
+            status="ok" if meeko_ok else "missing",
             requirement="vina",
             detail=(
-                f"配位子を PDBQT に変換できる（{'meeko' if meeko_ok else 'openbabel'}）"
-                if (meeko_ok or obabel_ok)
-                else "配位子を PDBQT に変換する手段が無い。Vina は PDBQT しか受け取らない"
+                "配位子を PDBQT に変換できる（meeko）"
+                if meeko_ok
+                else (
+                    "配位子を PDBQT に変換する手段が無い。Vina は PDBQT しか受け取らず、"
+                    "配位子の変換は Meeko だけで行う"
+                    + ("（Open Babel は受容体側のみで使う）" if obabel_ok else "")
+                )
             ),
             hint=(
                 None
-                if (meeko_ok or obabel_ok)
-                else "pip install meeko を入れること（または micromamba install -c conda-forge openbabel）"
+                if meeko_ok
+                else "pip install meeko を入れること（Open Babel では配位子の変換はできない）"
             ),
         )
     )

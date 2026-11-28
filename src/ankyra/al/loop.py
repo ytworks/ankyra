@@ -119,6 +119,10 @@ class CycleReport:
     train_stats: Any
     test_stats: Any
     outputs: dict[str, str]
+    #: fold ごとの探索の試行数。少なければ打ち切られた疑いがある。
+    trials_per_fold: list[int] = field(default_factory=list)
+    #: 探索が時間上限で打ち切られた可能性があるか。
+    budget_fired: bool = False
 
 
 def run_cycle(
@@ -136,11 +140,21 @@ def run_cycle(
 
     # ---- 1. 化合物の選択 ----------------------------------------------
     deps.trace.append(CYCLE_STEPS[0])
-    n_sample = n_sample_for_cycle(cycle, sample_num, state.n_initial_library)
+    # **1サイクル目は初期化合物リストを全件計算する。**
+    # 3.3.3 の選択式に任せると、確信度順の枠に主リストの化合物が入ってきて
+    # 初期リストが一部しか計算されない（12件の主リスト＋初期8件、`--sample-num 2` の
+    # 初回10件に初期化合物が5件しか入らない例が報告された）。
+    # `--initial-libpath` の契約は「初回に必ず全件」なので、初期リストは選択式を
+    # 通さずに**無条件で含め**、残りの枠を選択式で埋める（オーナーの決定）。
+    # 選択式そのもの（`select`）は疑似コードのまま変えない。
+    forced, candidates = _split_initial(state, cycle)
+    n_sample = sample_num if forced else n_sample_for_cycle(cycle, sample_num, 0)
     # 乱数を引くのはここだけ（3.3.3 の rand() 1回）。
     # 全件を選ぶ分岐では疑似コードが rand() を呼ばないので、こちらも引かない。
-    rand_value = 0.0 if n_sample >= len(state.undocked) else rng.rand_scalar()
-    partition = select(state.undocked, n_sample, rand_value, error_filter=deps.error_filter)
+    rand_value = 0.0 if n_sample >= len(candidates) else rng.rand_scalar()
+    partition = select(candidates, n_sample, rand_value, error_filter=deps.error_filter)
+    if forced:
+        partition = _prepend_forced(partition, forced, error_filter=deps.error_filter)
     if partition.n_dropped:
         log.info(
             "エラー化合物を %d 件除いた（選ばれた %d 件のうち）",
@@ -235,6 +249,11 @@ def run_cycle(
         n_trained_on=len(train_set),
         trained=trained,
         training_failures=list(getattr(surrogate, "failures", [])),
+        # 探索が打ち切られた可能性と fold ごとの試行数を**結果に残す**。
+        # ログだけでは、標準出力の JSON しか読まない呼び出し側が
+        # 「この数値が再現する条件で出たのか」を判断できない（docs/cli.md §3）。
+        trials_per_fold=list(getattr(surrogate.trainer, "trials_per_fold", [])),
+        budget_fired=bool(getattr(surrogate.trainer, "budget_fired", False)),
         train_stats=train_stats,
         test_stats=test_stats,
         outputs={
@@ -244,6 +263,39 @@ def run_cycle(
             "model": model_path,
             "model_result": result_path,
         },
+    )
+
+
+def _split_initial(state: ALState, cycle: int) -> tuple[list[Compound], list[Compound]]:
+    """1サイクル目に無条件で計算する分と、選択式にかける分に分ける。
+
+    初期化合物リストは `undocked` の**先頭**に置かれている
+    （`[*initial, *main]` の順で作る）。1サイクル目はまだ何も取り出していないので、
+    先頭の `n_initial_library` 件がそれである。
+    2サイクル目以降、および初期リストが無い場合は分けない。
+    """
+    if cycle != 1 or state.n_initial_library <= 0:
+        return [], state.undocked
+    count = min(state.n_initial_library, len(state.undocked))
+    return state.undocked[:count], state.undocked[count:]
+
+
+def _prepend_forced(
+    chosen: Partition, forced: list[Compound], *, error_filter: ErrorFilter
+) -> Partition:
+    """無条件に計算する分を、選択結果の**前**に足す。
+
+    エラー化合物の除去（3.3.4）は初期リストにも効かせる。計算に投げられない
+    化合物を無条件に投げる意味は無く、除いた件数は選択側と合わせて数える。
+    """
+    from dataclasses import replace
+
+    kept = error_filter(forced)
+    dropped = len(forced) - len(kept)
+    return replace(
+        chosen,
+        library=[*kept, *chosen.library],
+        n_dropped=chosen.n_dropped + dropped,
     )
 
 

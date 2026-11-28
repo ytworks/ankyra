@@ -124,7 +124,11 @@ def run_dock(
 
     outdir.mkdir(parents=True, exist_ok=True)
     cache = PrepCache(cache_dir, kind="receptor") if use_cache else None
-    receptor = prepare_receptor(pdb, fmt=RECEPTOR_FORMAT[engine_name], cache=cache)
+    # `--no-cache` のときは入力の隣ではなく**この実行の出力先**に置く
+    # （入力ディレクトリにファイルを作らない）
+    receptor = prepare_receptor(
+        pdb, fmt=RECEPTOR_FORMAT[engine_name], cache=cache, outdir_override=outdir
+    )
 
     # 化合物の前処理。エラー化合物は理由つきで落とす（3.3.4）
     compounds = list(zip(library.ids, library.smiles, strict=True))
@@ -191,7 +195,10 @@ def run_dock(
             extra={"n_completed": len(already_done), "n_remaining": len(remaining_ids)},
         )
 
-    to_dock = [lig for lig in prepared.prepared if lig.id in set(remaining_ids)]
+    # 集合はループの**前で一度だけ**作る。内包表記の中に書くと化合物ごとに
+    # 作り直され、10万件なら約100億件の挿入をしてからドッキングに進む
+    remaining = set(remaining_ids)
+    to_dock = [lig for lig in prepared.prepared if lig.id in remaining]
     outcomes: list[DockOutcome] = []
     # 解決後のエンジン設定。実際にドッキングした場合だけ入る（再開で全件が
     # 済んでいればエンジンを立てないので null）。

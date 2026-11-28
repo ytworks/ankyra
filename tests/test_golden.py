@@ -208,3 +208,50 @@ def test_initial_library_is_docked_in_the_first_cycle() -> None:
     assert initial_ids <= first_cycle, (
         f"初期化合物リストが1サイクル目に入っていない: {initial_ids - first_cycle}"
     )
+
+
+# --------------------------------------------------------------------------
+# 同値の並び順（レビュー本文の macOS での報告）
+# --------------------------------------------------------------------------
+def test_ties_in_the_sort_keys_are_detected() -> None:
+    """**並べ替えの鍵が同値になっている化合物を検出する。**
+
+    macOS arm64 で2サイクル目の `CMP-015` と `CMP-029` の順が入れ替わる、
+    という報告があった。この2件は `Predict` も `Confidence` も**完全に同値**で、
+    順序は安定ソートに任されている（入力順で決まる）。
+
+    §4.4 判断1 のとおり安定ソートは維持する（オーナーの決定）ので、
+    プラットフォーム間で順序が一致することは**契約にしない**。
+    代わりに「同値が起きていること」をここで可視化しておく。
+    同値が無くなればこのテストが教えてくれるし、順序の差を見たときに
+    「どこで同値になっているのか」をすぐ確認できる。
+
+    同値そのものは異常ではない。初期化合物リストは `Predict` が全件 `-3.0`、
+    再開リストも同値が並ぶので、**同値は例外でなく常態**である（§4.3）。
+    """
+    import csv
+
+    path = GOLDEN / "docked_library_iter_2.csv"
+    with path.open(encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+
+    keys: dict[tuple[str, str], list[str]] = {}
+    for row in rows:
+        keys.setdefault((row["Predict"], row["Confidence"]), []).append(row["ID"])
+    tied = {key: ids for key, ids in keys.items() if len(ids) > 1}
+
+    # ゴールデンで実際に同値になっている組を**そのまま固定する**。
+    # 並びは計算した順（選択順）で、ソート順ではない。
+    expected = [
+        ["CMP-001", "CMP-029", "CMP-015"],
+        ["CMP-002", "CMP-030", "CMP-016"],
+        ["CMP-012", "CMP-026"],
+        ["CMP-011", "CMP-025"],
+    ]
+    assert list(tied.values()) == expected, (
+        f"同値の組か、その中の並びが変わった: {list(tied.values())}\n"
+        "プラットフォーム間の順序一致は契約にしていないが（§4.4 判断1）、"
+        "同じ環境で変わったのなら選択の実装が変わっている"
+    )
+    # 報告された2件が同値であることが、順序の差の前提そのものである
+    assert {"CMP-015", "CMP-029"} <= set(expected[0])

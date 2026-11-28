@@ -13,6 +13,7 @@ import json
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -256,3 +257,98 @@ def test_dropping_unreadable_rows_does_not_shift_the_random_values(tmp_path: Pat
     all_values = {c["ID"]: c["Docking"] for c in from_good}
     for compound_id, value in kept_values.items():
         assert value == all_values[compound_id], f"{compound_id} の初期値がずれた"
+
+
+# --------------------------------------------------------------------------
+# [17] 初期化合物リストは1サイクル目に全件計算する
+# --------------------------------------------------------------------------
+def test_initial_library_is_fully_docked_in_the_first_cycle(tmp_path: Path) -> None:
+    """**`--initial-libpath` の化合物は初回に必ず全件計算する。**
+
+    レビューで報告された条件: 主リスト12件・初期8件・`--sample-num 2`。
+    以前は 3.3.3 の選択式に任せていたため、初期化合物が5件しか入らなかった。
+    主リストの予測が初期リストの `-3.0` より低いと、確信度順の枠を主リストが
+    取ってしまう（ここではそれを再現するため、主リストの予測を -9.0 にする）。
+
+    オーナーの決定により「初回に必ず全件」を契約とし、初期リストは選択式を
+    通さずに無条件で含める。選択式そのものは変えない。
+    """
+    import numpy as np
+
+    from ankyra.al import rng
+    from ankyra.al.compound import make_compound
+    from ankyra.al.loop import ALState, Deps, run_cycle
+    from fakes import allow_all, fake_dock, fake_surrogate_factory
+
+    def compound(name: str, value: float, libname: str) -> Any:
+        return make_compound(
+            compound_id=name,
+            smiles="CCO",
+            fingerprint=np.zeros(8, dtype=np.float32),
+            docking=value,
+            predict=value,
+            confidence=value,
+            libname=libname,
+        )
+
+    # 初期リストは 3.3.1 のとおり3つの値すべてが -3.0、主リストはそれより低い予測
+    initial = [compound(f"I{index:02d}", -3.0, "initial") for index in range(8)]
+    main = [compound(f"M{index:02d}", -9.0, "main") for index in range(12)]
+
+    state = ALState(undocked=[*initial, *main], n_initial_library=len(initial))
+    deps = Deps(dock=fake_dock, surrogate_factory=fake_surrogate_factory, error_filter=allow_all)
+    rng.seed(2)
+    report = run_cycle(
+        state,
+        deps,
+        cycle=1,
+        sample_num=2,
+        min_score_cutoff=-20.0,
+        max_score_cutoff=0.0,
+        resultpath=str(tmp_path),
+    )
+
+    chosen = [c["ID"] for c in report.partition.library]
+    initial_ids = [c["ID"] for c in initial]
+    assert [c for c in chosen if c.startswith("I")] == initial_ids, (
+        f"初期化合物が全件入っていない: {chosen}"
+    )
+    assert len(chosen) == len(initial) + 2, f"件数が 初期8 + sample_num 2 でない: {chosen}"
+    # 初期リストは選択結果の前に並ぶ（計算の順序を決める）
+    assert chosen[: len(initial)] == initial_ids
+
+
+def test_second_cycle_uses_only_sample_num(tmp_path: Path) -> None:
+    """2サイクル目以降は `--sample-num` 件だけで、初期リストの扱いは特別でない。"""
+    import numpy as np
+
+    from ankyra.al import rng
+    from ankyra.al.compound import make_compound
+    from ankyra.al.loop import ALState, Deps, run_cycle
+    from fakes import allow_all, fake_dock, fake_surrogate_factory
+
+    compounds = [
+        make_compound(
+            compound_id=f"M{index:02d}",
+            smiles="CCO",
+            fingerprint=np.zeros(8, dtype=np.float32),
+            docking=-5.0,
+            predict=-5.0 - index * 0.1,
+            confidence=0.1,
+            libname="main",
+        )
+        for index in range(10)
+    ]
+    state = ALState(undocked=compounds, n_initial_library=8, cycle=1)
+    deps = Deps(dock=fake_dock, surrogate_factory=fake_surrogate_factory, error_filter=allow_all)
+    rng.seed(2)
+    report = run_cycle(
+        state,
+        deps,
+        cycle=2,
+        sample_num=3,
+        min_score_cutoff=-20.0,
+        max_score_cutoff=0.0,
+        resultpath=str(tmp_path),
+    )
+    assert len(report.partition.library) == 3, "2サイクル目は sample_num 件だけ"
