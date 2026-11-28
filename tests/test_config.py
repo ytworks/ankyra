@@ -164,8 +164,11 @@ def test_settings_are_frozen() -> None:
 # JSON Schema
 # --------------------------------------------------------------------------
 def test_get_all_schemas() -> None:
+    from ankyra.config import ARGUMENT_SCHEMAS
+
     payload = get_schema()
-    assert set(payload["schemas"]) == set(schema_registry())
+    # 結果などのモデルに加えて、parser から生成する引数のスキーマも含む
+    assert set(payload["schemas"]) == set(schema_registry()) | set(ARGUMENT_SCHEMAS)
     # JSON として出せること
     json.dumps(payload)
 

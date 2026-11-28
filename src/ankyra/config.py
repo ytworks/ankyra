@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from pathlib import Path
@@ -236,27 +237,63 @@ def schema_registry() -> dict[str, type[BaseModel]]:
     """
     from ankyra.doctor import DoctorReport
     from ankyra.manifest import RunManifest
+    from ankyra.schemas import RESULT_MODELS
 
     return {
         "common": CommonOptions,
         "box": BoxOptions,
         "doctor": DoctorReport,
         "run_manifest": RunManifest,
+        # 主要コマンドの結果（レビュー [21]）。呼び出し側が返却値を自己検査できる
+        **RESULT_MODELS,
     }
+
+
+#: 引数のスキーマ。名前から、それを組み立てるサブコマンドへの対応。
+#: **parser から自動生成する**（手で写すと実物とずれる）。
+ARGUMENT_SCHEMAS: Final[dict[str, str]] = {
+    "dock_arguments": "dock",
+    "al_arguments": "al",
+    "prep_receptor_arguments": "prep receptor",
+    "prep_ligands_arguments": "prep ligands",
+    "doctor_arguments": "doctor",
+}
+
+
+def _argument_schema(name: str) -> dict[str, Any]:
+    """サブコマンドの parser から引数のスキーマを作る。"""
+    from ankyra.cli import build_parser
+    from ankyra.schemas import arguments_schema
+
+    path = ARGUMENT_SCHEMAS[name].split()
+    parser: Any = build_parser()
+    for part in path:
+        actions = [
+            action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+        ]
+        parser = actions[0].choices[part]
+    return arguments_schema(parser, title=f"ankyra {ARGUMENT_SCHEMAS[name]} の引数")
 
 
 def get_schema(name: str | None = None) -> dict[str, Any]:
     """JSON Schema を取り出す。``name`` を省略すると全部返す。"""
     registry = schema_registry()
     if name is None:
-        return {"schemas": {key: _json_schema(model) for key, model in sorted(registry.items())}}
+        return {
+            "schemas": {
+                **{key: _json_schema(model) for key, model in sorted(registry.items())},
+                **{key: _argument_schema(key) for key in sorted(ARGUMENT_SCHEMAS)},
+            }
+        }
+    if name in ARGUMENT_SCHEMAS:
+        return _argument_schema(name)
     model = registry.get(name)
     if model is None:
         raise UsageError(
             ErrorCode.INVALID_ARGUMENT,
             f"知らないスキーマ名である: {name!r}",
-            f"使える名前は: {', '.join(sorted(registry))}",
-            details={"available": sorted(registry)},
+            f"使える名前は: {', '.join(sorted({*registry, *ARGUMENT_SCHEMAS}))}",
+            details={"available": sorted({*registry, *ARGUMENT_SCHEMAS})},
         )
     return _json_schema(model)
 
@@ -306,6 +343,7 @@ def dumps_json(payload: Any) -> str:
 
 
 __all__ = [
+    "ARGUMENT_SCHEMAS",
     "ENGINE_ALIASES",
     "RETIRED_ENGINES",
     "BoxOptions",

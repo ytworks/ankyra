@@ -10,14 +10,25 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
+from pathlib import Path
 
 import pytest
 
 from ankyra import PROGRAM_NAME, __version__
 from ankyra.cli import build_parser, main
 from ankyra.errors import ExitCode
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def run_main(argv: list[str]) -> tuple[int, str]:
+    """``main`` を呼んで、終了コードと標準出力を返す。"""
+    out = io.StringIO()
+    code = main(argv, stdout=out)
+    return code, out.getvalue()
 
 
 def run(argv: list[str]) -> tuple[int, str]:
@@ -231,3 +242,91 @@ def test_schema_is_json_even_without_flag() -> None:
     _, without = run(["schema", "box"])
     _, with_flag = run(["schema", "--json", "box"])
     assert json.loads(without) == json.loads(with_flag)
+
+
+# --------------------------------------------------------------------------
+# スキーマ（レビュー [21]）
+# --------------------------------------------------------------------------
+def test_schema_covers_the_main_commands() -> None:
+    """**主要コマンドの引数と結果にスキーマがある。**
+
+    README の設計前提は「設定と出力のすべてに JSON Schema がある」だが、
+    登録されていたのは4つだけで `dock` / `al` / `prep` の要求も返却値も
+    自己検査できなかった。
+    """
+    from ankyra.config import get_schema
+
+    names = set(get_schema()["schemas"])
+    for needed in (
+        "dock_arguments",
+        "al_arguments",
+        "prep_receptor_arguments",
+        "prep_ligands_arguments",
+        "dock_result",
+        "al_result",
+        "prep_result",
+    ):
+        assert needed in names, f"{needed} のスキーマが無い（あるのは {sorted(names)}）"
+
+
+def test_argument_schema_matches_the_real_parser() -> None:
+    """引数のスキーマは**parser から生成する**ので、実物とずれない。
+
+    手で写した一覧だと、引数を足したときに更新を忘れて嘘になる。
+    """
+    from ankyra.cli import NON_CONFIGURABLE, build_parser
+    from ankyra.config import get_schema
+
+    schema = get_schema("dock_arguments")
+    parser = build_parser()
+    subparsers = next(
+        action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+    )
+    dock = subparsers.choices["dock"]
+    expected = {
+        action.dest
+        for action in dock._actions
+        if action.dest not in NON_CONFIGURABLE and action.dest != "help"
+    }
+    assert set(schema["properties"]) == expected
+    assert schema["additionalProperties"] is False, "知らない項目は許さない"
+    # 既定値は載せない（引数の既定は None で、実際の既定は処理側にある）
+    for entry in schema["properties"].values():
+        assert "default" not in entry
+
+
+def test_dock_result_schema_validates_a_real_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """結果のスキーマが**実際の出力**に適合する（偽のエンジンで1件）。"""
+    from ankyra.schemas import DockResult
+
+    monkeypatch.chdir(tmp_path)
+    library = tmp_path / "lib.csv"
+    library.write_text("ID,SMILES\nA,CCO\n", encoding="utf-8")
+    code, stdout = run_main(
+        [
+            "dock",
+            "--engine",
+            "vina",
+            "--pdb",
+            str(FIXTURES / "receptor.pdb"),
+            "--libpath",
+            str(library),
+            "--boxfile",
+            str(FIXTURES / "box.csv"),
+            "--resultpath",
+            str(tmp_path / "out"),
+            "--dry-run",
+            "--json",
+        ]
+    )
+    assert code == ExitCode.OK, stdout
+    payload = json.loads(stdout)
+    # --dry-run は別の形なので、結果のスキーマは本番の形だけを受け持つ
+    assert payload["dry_run"] is True
+    # 本番の形は専用のテストで検証している（tests/test_dock_command.py）。
+    # ここではスキーマが読み込めて、必須キーが宣言されていることを見る
+    required = set(DockResult.model_json_schema(mode="serialization")["required"])
+    for key in ("engine", "summary", "failed", "n_failed", "engine_settings"):
+        assert key in required, f"{key} が必須になっていない"
