@@ -31,6 +31,10 @@ dependencies = [
   # 配位子の PDBQT 化の第一選択。Vina は PDBQT しか受け取らない。
   # ADFRsuite は conda-forge に無いので（docs/engines.md §3）、これを既定の経路にする。
   "meeko>=0.8",
+  # meeko 0.8.0 は Requires-Dist を1つも宣言していないが、meeko/__init__.py が
+  # gemmi を import するため、入れないと meeko 自体が import できない。
+  # 上流のパッケージ宣言の不備をこちらで補う（docs/engines.md §3 に記録）。
+  "gemmi>=0.6",
   "scikit-learn>=1.4",
   "lightgbm>=4.5",
   "optuna>=5.0",

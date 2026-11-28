@@ -286,25 +286,40 @@ def check_ligand_preparation() -> list[Check]:
         name: shutil.which(name) for name in ("mk_prepare_ligand.py", "mk_prepare_receptor.py")
     }
     found_scripts = {name: p for name, p in meeko_scripts.items() if p}
-    meeko_ok = meeko_version is not None
+    # 版が取れるだけでは足りない。meeko 0.8.0 は Requires-Dist を1つも宣言していないのに
+    # meeko/__init__.py が gemmi を import するため、gemmi が無いと import が失敗する。
+    # LightGBM の OpenMP と同じ型の落とし穴なので、実際に import して確かめる。
+    meeko_import_failure = _import_failure("meeko") if meeko_version is not None else None
+    meeko_ok = meeko_version is not None and meeko_import_failure is None
     checks.append(
         Check(
             name="meeko",
-            status="ok" if meeko_ok else "missing",
+            status=(
+                "ok" if meeko_ok else ("error" if meeko_import_failure is not None else "missing")
+            ),
             # 個々の道具は任意扱いにする。「配位子を PDBQT にできるか」は
             # 下の ligand_prep でまとめて判定する（どちらか一方あれば足りる）。
             requirement="optional",
             detail=(
-                "配位子の PDBQT 化に使う（第一選択）"
+                "配位子・受容体の PDBQT 化に使う（第一選択）。import できることも確認した"
                 if meeko_ok
-                else "Meeko が無い。Open Babel にフォールバックする"
+                else (
+                    f"Meeko {meeko_version} は入っているが import できない"
+                    if meeko_import_failure is not None
+                    else "Meeko が無い。Open Babel にフォールバックする"
+                )
             ),
+            output=meeko_import_failure,
             version=meeko_version,
             path=", ".join(found_scripts.values()) or None,
             hint=(
                 None
                 if meeko_ok
-                else "pip install meeko （または micromamba install -c conda-forge meeko）"
+                else (
+                    "pip install gemmi を入れること（meeko は宣言していないが import で必要）"
+                    if meeko_import_failure is not None
+                    else "pip install meeko gemmi を入れること"
+                )
             ),
         )
     )

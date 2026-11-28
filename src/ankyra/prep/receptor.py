@@ -1,0 +1,277 @@
+"""受容体の前処理。PDB から、エンジンが受け取る形式に変換してキャッシュする。
+
+エンジンごとに要る形式が違う（docs/engines.md）。
+
+- **Vina** は PDBQT しか受け取らない。
+- **Uni-Dock2** は PDB か DMS を受け取る。DMS は「準備済み」として扱われ、
+  受容体の前処理（ambertools によるパラメータ化）が飛ぶ。同じ受容体を何度も
+  使うので、一度 DMS にしてキャッシュする（指示書5.2）。
+
+実コマンドは段階0・段階2で実機で確認したものだけを使う。
+
+| 形式 | コマンド | 実測の所要時間 |
+|---|---|---|
+| PDBQT | ``mk_prepare_receptor.py --read_pdb <pdb> -p <out.pdbqt>`` | 1.30 秒（901原子） |
+| DMS | ``unidock2 protein_prep -r <pdb> -o <out.dms>`` | 3.61 秒（901原子） |
+
+タイムアウトの既定は1時間（判断14）。本番規模の受容体は時間がかかるので、
+短いタイムアウトは正常な計算を殺す。
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final, Literal
+
+from ankyra.errors import AnkyraError, EnvironmentNotReady, ErrorCode, InputError
+from ankyra.logging_setup import get_logger
+from ankyra.prep.cache import PrepCache
+
+log = get_logger("prep.receptor")
+
+#: エンジンが受け取る受容体の形式。
+ReceptorFormat = Literal["pdbqt", "dms"]
+
+#: 外部コマンドを待つ上限（秒）。判断14 により1時間以上にする。
+DEFAULT_TIMEOUT_S: Final[float] = 3600.0
+
+#: キャッシュに置くファイル名。形式ごとに1つ。
+_CACHE_FILENAME: Final[dict[str, str]] = {
+    "pdbqt": "receptor.pdbqt",
+    "dms": "receptor.dms",
+}
+
+
+@dataclass(frozen=True)
+class PreparedReceptor:
+    """変換済みの受容体。"""
+
+    path: Path
+    format: ReceptorFormat
+    source: Path
+    #: どの道具で作ったか。``passthrough`` は入力が既にその形式だった場合。
+    tool: str
+    from_cache: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "path": str(self.path),
+            "format": self.format,
+            "source": str(self.source),
+            "tool": self.tool,
+            "from_cache": self.from_cache,
+        }
+
+
+def _run_tool(command: list[str], *, timeout_s: float, what: str, cwd: Path | None = None) -> str:
+    """外部コマンドを走らせる。失敗したら理由つきで投げる。
+
+    作業ディレクトリは ``cwd`` で渡す。``os.chdir`` は使わない
+    （プロセス全体に効く副作用なので、並列実行で互いを壊す）。
+    """
+    log.debug("実行: %s", " ".join(command), extra={"command": command})
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+            cwd=None if cwd is None else str(cwd),
+        )
+    except FileNotFoundError as exc:
+        raise EnvironmentNotReady(
+            ErrorCode.ENGINE_NOT_FOUND,
+            f"{what} に必要なコマンドが見つからない: {command[0]}",
+            "`ankyra doctor --json` で不足している道具と導入方法を確認すること",
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise AnkyraError(
+            ErrorCode.RECEPTOR_PREPARATION_FAILED,
+            f"{what} が {timeout_s:.0f} 秒を超えた",
+            "受容体が非常に大きい場合は timeout を延ばすこと",
+        ) from exc
+
+    output = (completed.stdout + completed.stderr).strip()
+    if completed.returncode != 0:
+        raise AnkyraError(
+            ErrorCode.RECEPTOR_PREPARATION_FAILED,
+            f"{what} が失敗した（終了コード {completed.returncode}）",
+            "受容体の PDB が壊れていないか確認すること。詳細は details の出力を見ること",
+            details={"command": command, "output": output[-4000:]},
+        )
+    return output
+
+
+def _to_pdbqt(pdb: Path, outdir: Path, *, timeout_s: float) -> tuple[Path, str]:
+    """PDB を PDBQT にする。Meeko を第一選択、無ければ Open Babel。"""
+    meeko = shutil.which("mk_prepare_receptor.py") or shutil.which("mk_prepare_receptor")
+    if meeko is not None:
+        name = _CACHE_FILENAME["pdbqt"]
+        # Meeko は出力先を作業ディレクトリ基準で書くので、cwd を渡して相対名で書かせる
+        _run_tool(
+            [meeko, "--read_pdb", str(pdb.resolve()), "-p", name],
+            timeout_s=timeout_s,
+            what="受容体の PDBQT 化（Meeko）",
+            cwd=outdir,
+        )
+        produced = outdir / name
+        if not produced.is_file():
+            raise AnkyraError(
+                ErrorCode.RECEPTOR_PREPARATION_FAILED,
+                f"Meeko が PDBQT を出力しなかった: {produced}",
+                "受容体の PDB に欠損残基が無いか確認すること",
+            )
+        return produced, "meeko"
+
+    obabel = shutil.which("obabel")
+    if obabel is not None:
+        produced = outdir / _CACHE_FILENAME["pdbqt"]
+        # Open Babel 経路では Gasteiger 電荷を使う（指示書5.1 のフォールバック）
+        _run_tool(
+            [
+                obabel,
+                str(pdb.resolve()),
+                "-O",
+                str(produced),
+                "-xr",
+                "--partialcharge",
+                "gasteiger",
+            ],
+            timeout_s=timeout_s,
+            what="受容体の PDBQT 化（Open Babel）",
+        )
+        if not produced.is_file():
+            raise AnkyraError(
+                ErrorCode.RECEPTOR_PREPARATION_FAILED,
+                f"Open Babel が PDBQT を出力しなかった: {produced}",
+                "受容体の PDB が読めるか確認すること",
+            )
+        return produced, "openbabel"
+
+    raise EnvironmentNotReady(
+        ErrorCode.DEPENDENCY_NOT_FOUND,
+        "受容体を PDBQT にする道具が無い（Vina は PDBQT しか受け取らない）",
+        "pip install meeko gemmi を入れること（または micromamba install -c conda-forge openbabel）",
+    )
+
+
+def _to_dms(pdb: Path, outdir: Path, *, timeout_s: float) -> tuple[Path, str]:
+    """PDB を DMS にする。``unidock2 protein_prep`` を使う。
+
+    DMS を受容体として渡すと Uni-Dock2 の前処理が飛ぶ（段階0で実証済み）。
+    """
+    unidock2 = shutil.which("unidock2")
+    if unidock2 is None:
+        raise EnvironmentNotReady(
+            ErrorCode.ENGINE_NOT_FOUND,
+            "unidock2 が PATH に無いので受容体を DMS にできない",
+            "`ankyra doctor --json` で unidock2 の導入方法を確認すること",
+        )
+    produced = outdir / _CACHE_FILENAME["dms"]
+    # protein_prep は -o のパスを尊重する（docking 側は中間ディレクトリに出すので使わない）
+    _run_tool(
+        [unidock2, "protein_prep", "-r", str(pdb.resolve()), "-o", str(produced)],
+        timeout_s=timeout_s,
+        what="受容体の DMS 化（unidock2 protein_prep）",
+    )
+    if not produced.is_file():
+        raise AnkyraError(
+            ErrorCode.RECEPTOR_PREPARATION_FAILED,
+            f"unidock2 protein_prep が DMS を出力しなかった: {produced}",
+            "受容体の PDB から水分子やヘテロ原子を除いて試すこと",
+        )
+    return produced, "unidock2"
+
+
+def prepare_receptor(
+    pdb: str | Path,
+    *,
+    fmt: ReceptorFormat,
+    cache: PrepCache | None = None,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    force: bool = False,
+) -> PreparedReceptor:
+    """受容体を ``fmt`` の形式にして返す。キャッシュがあれば使い回す。
+
+    Args:
+        pdb: 入力。PDB、または既に目的の形式になっているファイル。
+        fmt: ``pdbqt``（Vina 用）か ``dms``（Uni-Dock2 用）。
+        cache: 使うキャッシュ。``None`` なら毎回変換する。
+        timeout_s: 外部コマンドを待つ上限。既定は1時間（判断14）。
+        force: キャッシュを無視して作り直す。
+    """
+    source = Path(pdb)
+    if not source.is_file():
+        raise InputError(
+            ErrorCode.INPUT_NOT_FOUND,
+            f"受容体のファイルが無い: {source}",
+            "--pdb に実在するファイルのパスを与えること",
+        )
+
+    # 既に目的の形式なら何もしない。DMS は「準備済み」として扱われる（docs/engines.md §2.7）
+    if source.suffix.lower() == f".{fmt}":
+        log.debug("受容体は既に %s なのでそのまま使う: %s", fmt, source)
+        return PreparedReceptor(
+            path=source.resolve(), format=fmt, source=source, tool="passthrough", from_cache=False
+        )
+
+    entry = None
+    if cache is not None:
+        entry = cache.entry(inputs=[source], settings={"format": fmt})
+        name = _CACHE_FILENAME[fmt]
+        if not force and entry.has(name):
+            log.info(
+                "受容体の %s はキャッシュにあった: %s",
+                fmt,
+                entry.path(name),
+                extra={"format": fmt, "cache_key": entry.key},
+            )
+            return PreparedReceptor(
+                path=entry.path(name),
+                format=fmt,
+                source=source,
+                tool="cache",
+                from_cache=True,
+            )
+
+    with tempfile.TemporaryDirectory(prefix="ankyra-receptor-") as work:
+        workdir = Path(work)
+        # Meeko は作業ディレクトリ基準で書くので、そこで走らせる
+        produced, tool = (
+            _to_pdbqt(source, workdir, timeout_s=timeout_s)
+            if fmt == "pdbqt"
+            else _to_dms(source, workdir, timeout_s=timeout_s)
+        )
+        log.info(
+            "受容体を %s にした（%s）: %s",
+            fmt,
+            tool,
+            produced.name,
+            extra={"format": fmt, "tool": tool},
+        )
+        if cache is not None and entry is not None:
+            cache.prepare_directory(
+                entry,
+                meta={"source": str(source.resolve()), "format": fmt, "tool": tool},
+            )
+            stored = cache.store(entry, _CACHE_FILENAME[fmt], produced)
+            return PreparedReceptor(
+                path=stored, format=fmt, source=source, tool=tool, from_cache=False
+            )
+        # キャッシュを使わない場合は、一時ディレクトリが消える前に隣に残す
+        final = source.parent / _CACHE_FILENAME[fmt]
+        shutil.copyfile(produced, final)
+        return PreparedReceptor(path=final, format=fmt, source=source, tool=tool, from_cache=False)
+
+
+__all__ = [
+    "DEFAULT_TIMEOUT_S",
+    "PreparedReceptor",
+    "ReceptorFormat",
+    "prepare_receptor",
+]

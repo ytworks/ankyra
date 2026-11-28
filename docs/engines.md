@@ -463,7 +463,7 @@ PDB 経路では `tleap.in` / `tleap.log` / `receptor.prmtop` / `receptor.inpcrd
 | パッケージ | 確認結果 |
 |---|---|
 | `rdkit` | PyPI 2026.9.2（cp312 wheel あり）/ conda-forge 2026.09.3。ud2 環境には 2025.09.5 が入った |
-| `meeko` | PyPI 0.8.0 / conda-forge 0.8.0 |
+| `meeko` | PyPI 0.8.0 / conda-forge 0.8.0。**依存を1つも宣言していないのに `gemmi` を import するため、`gemmi` を入れないと meeko 自体が import できない**（§3.1） |
 | `openbabel` | conda-forge 3.2.1 |
 | `pdbfixer` | conda-forge 1.12（ud2 環境に同梱された） |
 | **`adfr-suite`** | **conda-forge に存在しない。** `autodock-vina` も conda-forge に無い |
@@ -475,6 +475,42 @@ PDB 経路では `tleap.in` / `tleap.log` / `receptor.prmtop` / `receptor.inpcrd
 ADFRsuite が conda に無いため、**受容体の PDBQT 化は Meeko 0.8 の `mk_prepare_receptor` を主経路**とし、
 水素が無い PDB には pdbfixer を前段に置く。ADFR の `prepare_receptor` は PATH にあれば使える任意経路に留め、
 Docker には入れない。
+
+### 3.1 Meeko は `gemmi` を宣言していないのに必要とする（実測）
+
+`pip install meeko` だけでは **meeko が import できない。**
+
+```
+$ mk_prepare_receptor.py --help
+  File ".../meeko/chemtempgen.py", line 1, in <module>
+    import gemmi
+ModuleNotFoundError: No module named 'gemmi'
+```
+
+meeko 0.8.0 の `Requires-Dist` は**空**である（`importlib.metadata.requires("meeko")` が
+何も返さない）のに、`meeko/__init__.py` が `polymer` → `chemtempgen` → `gemmi` と
+import する。上流のパッケージ宣言の不備なので、本ツールの依存に `gemmi` を足して補う。
+
+これは LightGBM の OpenMP（§3 の `lightgbm` の行）と**同じ型の落とし穴**である:
+「入っているのに動かない」状態を、版だけ見る検査は OK と報告してしまう。
+`ankyra doctor` は meeko も**実際に import して**確かめる。
+
+### 3.2 受容体を PDBQT にする実コマンド（実測）
+
+```
+$ mk_prepare_receptor.py --read_pdb receptor.pdb -p receptor.pdbqt
+Template padding will be used.
+ gasteiger charges will be read from template file
+Files written:
+receptor.pdbqt <-- static (i.e., rigid) receptor input file
+```
+
+- 901原子の受容体で **1.30 秒**、出力は 88,960 バイト、1,112 原子（水素が付加される）。
+- `--read_pdb` を使うと ProDy は要らない（`-i` / `--read_with_prody` は ProDy が必要）。
+- 電荷は Gasteiger がテンプレートから読まれる。
+- 出力先は**作業ディレクトリ基準**で書かれるので、呼ぶ側で作業ディレクトリを指定する。
+
+### 3.3 optuna の経路
 
 `optuna` の経路（確認済み）: optuna 5.1.0 の `optuna/integration/lightgbm.py` は現存するが、
 中身は `optuna_integration.lightgbm` への委譲シムで、import 時に `FutureWarning`
