@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
+from typing import Final
 
 import numpy as np
 import pytest
@@ -168,9 +170,69 @@ def test_golden(tmp_path: Path) -> None:
         golden = GOLDEN / name
         assert produced.is_file(), f"{name} が出力されていない"
         assert golden.is_file(), f"ゴールデンが無い: {name}"
-        assert produced.read_text(encoding="utf-8") == golden.read_text(encoding="utf-8"), (
-            f"{name} の内容が変わった"
-        )
+        compare_golden_file(name, produced, golden)
+
+
+#: 派生統計の許容差（相対）。**この範囲で一致すれば合格とする。**
+#:
+#: 偽のモデル自体は整数で計算するので機械に依存しないが、`model_result` と
+#: `chart` に入る相関係数・R2・誤差は numpy の統計関数（内部で BLAS を使う）で
+#: 計算しており、**縮約順序が機械によって変わるため末尾の桁が揺れる**
+#: （macOS arm64 で相関係数が 0.7716868798310015 対 ...16 になった実測がある）。
+#:
+#: ここで固定したいのは「どの化合物が選ばれ、どの値で学習したか」であって、
+#: 統計の最終桁ではない。そこで**ID と Docking/Predict/Confidence は厳密に、
+#: 派生統計は許容差つきで**比べる。製品側の数値計算は変えない。
+STATISTIC_TOLERANCE: Final = 1e-12
+
+#: 1行まるごと厳密に比べるファイル。偽のモデルの出力そのものなので揺れない。
+EXACT_FILES: Final = frozenset(
+    {
+        "docked_library_iter_1.csv",
+        "docked_library_iter_2.csv",
+        "docked_library_iter_3.csv",
+        "docked_library_iter_4.csv",
+        "predicted_list.csv",
+    }
+)
+
+
+def compare_golden_file(name: str, produced: Path, golden: Path) -> None:
+    """ゴールデンと比べる。**保証する範囲を明示する。**
+
+    - 化合物の一覧（ID・SMILES・Docking・Predict・Confidence）は**1文字も変えない**
+    - `chart` と `model_result` の派生統計は :data:`STATISTIC_TOLERANCE` まで許す
+    """
+    produced_text = produced.read_text(encoding="utf-8")
+    golden_text = golden.read_text(encoding="utf-8")
+    if name in EXACT_FILES or produced_text == golden_text:
+        assert produced_text == golden_text, f"{name} の内容が変わった"
+        return
+
+    produced_lines = produced_text.splitlines()
+    golden_lines = golden_text.splitlines()
+    assert len(produced_lines) == len(golden_lines), f"{name} の行数が変わった"
+    for index, (left, right) in enumerate(zip(produced_lines, golden_lines, strict=True), start=1):
+        if left == right:
+            continue
+        left_parts = re.split(r"(?<=[,:])\s*|\s+", left.strip())
+        right_parts = re.split(r"(?<=[,:])\s*|\s+", right.strip())
+        assert len(left_parts) == len(right_parts), f"{name}:{index} の形が変わった"
+        for produced_cell, golden_cell in zip(left_parts, right_parts, strict=True):
+            if produced_cell == golden_cell:
+                continue
+            try:
+                produced_value = float(produced_cell.rstrip(","))
+                golden_value = float(golden_cell.rstrip(","))
+            except ValueError:
+                raise AssertionError(
+                    f"{name}:{index} の数でない部分が変わった: {produced_cell!r} 対 {golden_cell!r}"
+                ) from None
+            scale = max(abs(golden_value), 1.0)
+            assert abs(produced_value - golden_value) <= STATISTIC_TOLERANCE * scale, (
+                f"{name}:{index} の統計が許容差を超えて変わった: "
+                f"{produced_value!r} 対 {golden_value!r}"
+            )
 
 
 def test_golden_run_is_reproducible(tmp_path: Path) -> None:
@@ -183,6 +245,7 @@ def test_golden_run_is_reproducible(tmp_path: Path) -> None:
     ids_second = run_golden(second)
     assert ids_first == ids_second
     for name in GOLDEN_FILES:
+        # 同じ機械の同じプロセスなので、ここは**完全一致**を要求する
         assert (first / name).read_text(encoding="utf-8") == (second / name).read_text(
             encoding="utf-8"
         ), name

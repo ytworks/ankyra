@@ -93,7 +93,7 @@ AL_DEFAULTS: Final[dict[str, Any]] = {
     "is_dump": False,
 }
 
-#: 必須の引数。
+#: 必須の引数。**検査は設定ファイルの合成後に行う**（`cli.require_values`）。
 AL_REQUIRED: Final[tuple[str, ...]] = ("libpath", "pdb")
 
 
@@ -128,7 +128,11 @@ def add_al_arguments(parser: argparse.ArgumentParser) -> None:
                 dest=argument.dest,
                 type={"str": str, "int": int, "float": float}[argument.kind],
                 default=None,
-                required=argument.name in AL_REQUIRED,
+                # **argparse に必須を任せない。** 必須の検査は設定ファイルを
+                # 合成した**後**に行う（`cli.require_values`）。ここで必須に
+                # すると、必須項目を `--config` のファイルだけに書いた場合に
+                # ファイルを読む前に止まってしまう。
+                required=False,
                 help=argument.help,
             )
 

@@ -140,6 +140,7 @@ def build_dock_function(
         from ankyra.prep.template import load_reference
 
         reference = load_reference(template_sdf, box=box)
+    from ankyra.prep.template import default_min_core_atoms
 
     receptor = prepare_receptor(pdb, fmt=RECEPTOR_FORMAT[engine], cache=PrepCache(kind="receptor"))
 
@@ -157,6 +158,13 @@ def build_dock_function(
             "n_repeat": n_repeat,
             "seed": seed,
             "template_sdf": (file_sha256(template_sdf) if template_sdf is not None else None),
+            # **解決後の下限**を入れる。これで誰が計算対象になるかが決まるので、
+            # 変えたらドッキングの履歴も使い回してはいけない
+            "min_core_atoms": (
+                default_min_core_atoms(reference)
+                if (reference is not None and min_core_atoms is None)
+                else min_core_atoms
+            ),
         }
     )
 
@@ -322,6 +330,9 @@ def run_al(
         "max_score_cutoff": max_score_cutoff,
         "n_repeat": n_repeat,
         "template_sdf": _content_key(template_sdf),
+        # 共通骨格の下限は**どの化合物が計算されるか**を変えるので、
+        # 再開の可否に効く（下限を変えて再開すると旧条件の結果が混ざる）
+        "min_core_atoms": min_core_atoms,
         "seed": seed,
     }
 
@@ -343,7 +354,8 @@ def run_al(
         state = load_state(resultpath, settings=resume_values, featurize=featurizer)
         initial_count = state.n_initial_library
         restart_count = 0
-        # 再開時は状態ファイルの化合物を使うので、読み込み時の検査は済んでいる
+        # 再開時は状態ファイルの化合物を使うので、読み込み時の検査は済んでいる。
+        # 読めなかった SMILES は `state.excluded` に入って戻ってくる
         unreadable = []
     else:
         # 3.3.1 の初期値。主リストだけが乱数を使う
@@ -382,6 +394,9 @@ def run_al(
             docked=list(restart),
             undocked=undocked,
             n_initial_library=len(initial),
+            # **読めなかった SMILES も状態に積む。** チェックポイントに入るので
+            # 再開しても同じ累積結果に同じ失敗が出る（以前は再開で消えていた）。
+            excluded=list(unreadable),
         )
         initial_count = len(initial)
         restart_count = len(restart)
@@ -503,9 +518,10 @@ def run_al(
             # 実際にスコアが付いた件数。`n_docked` には失敗も入っているので
             # 「成功したか」はこちらで判断する
             "n_scored": n_scored,
-            "n_failed": len(failed) + len(unreadable) + len(excluded_unique),
-            # 読めなかった SMILES / 前処理や共通骨格で落ちた分 / エンジンの失敗
-            "failed": [*unreadable, *excluded_unique, *failed],
+            # `excluded_unique` に読めなかった SMILES も入っている（状態に積むため）
+            "n_failed": len(failed) + len(excluded_unique),
+            # 落とした化合物（読めない SMILES・禁止元素・共通骨格）とエンジンの失敗
+            "failed": [*excluded_unique, *failed],
             "n_undocked": len(state.undocked),
             "n_initial_library": initial_count,
             "n_restart": restart_count,
@@ -529,9 +545,8 @@ def run_al(
                 for report in reports
             ],
         },
-        exit_code=(
-            ExitCode.OK if not (failed or unreadable or excluded_unique) else ExitCode.PARTIAL
-        ),
+        exit_code=(ExitCode.OK if not (failed or excluded_unique) else ExitCode.PARTIAL),
+        output_dir=str(outdir),
     )
 
 

@@ -579,7 +579,15 @@ def _relocate_poses(
         # 化合物 ID からは決まらず、元のパスからも決まらない
         # （ワーカの作業ディレクトリは使い回され、出力名も毎回同じなので、
         #   元のパスを使うと次のバッチが前のバッチのファイルを上書きする）
-        target = poses_dir / f"{safe_filename(source.stem)}_{label}{source.suffix}"
+        # 名前は「そのバッチの札」と「元のパス」の**両方**から作る。
+        # - 札だけ: メモリ不足で分割したとき、2つの再試行が同じ名前になる
+        #   （分割後の作業先は違うのに、バッチの札は同じなので）
+        # - 元のパスだけ: ワーカの作業先は使い回され出力名も毎回同じなので、
+        #   次のバッチが前のバッチのファイルを上書きする
+        target = (
+            poses_dir
+            / f"{safe_filename(source.stem)}_{label}_{_short_digest(source_key)}{source.suffix}"
+        )
         shutil.move(str(source), target)
         relocated[source_key] = str(target)
         moved.append(replace(outcome, pose_path=str(target)))
@@ -625,8 +633,15 @@ def _dock_with_retry(
             middle,
             len(batch) - middle,
         )
-        first = _dock_with_retry(batch[:middle], dock=dock, workdir=workdir, gpu=gpu, tuner=tuner)
-        second = _dock_with_retry(batch[middle:], dock=dock, workdir=workdir, gpu=gpu, tuner=tuner)
+        # **分けた呼び出しごとに別の作業先を使う。** 同じ場所を使い回すと、
+        # 2回目の出力 SDF が1回目のものを上書きし、前半の化合物の
+        # `pose_path` が後半だけを含むファイルを指す（実際にそうなっていた）。
+        first = _dock_with_retry(
+            batch[:middle], dock=dock, workdir=workdir / "split_a", gpu=gpu, tuner=tuner
+        )
+        second = _dock_with_retry(
+            batch[middle:], dock=dock, workdir=workdir / "split_b", gpu=gpu, tuner=tuner
+        )
         return [*first, *second]
     return outcomes
 

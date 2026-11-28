@@ -338,3 +338,45 @@ def test_explicit_batch_size_is_an_upper_bound(tmp_path: Path) -> None:
     )
     assert sum(sizes) == 8
     assert max(sizes) <= 2, f"指定した 2 件を超えている: {sizes}"
+
+
+def test_retry_after_oom_keeps_both_halves_poses(tmp_path: Path) -> None:
+    """**メモリ不足で分割して再実行しても、両方のポーズが残る。**
+
+    以前は分けた呼び出しが同じ作業先の同じ SDF に書いたので、2回目が1回目を
+    上書きし、前半の化合物の `pose_path` が後半だけを含むファイルを指していた。
+    """
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    compounds = make_compounds(4, tmp_path)
+    seen: list[int] = []
+
+    def dock(batch: list[tuple[str, Path]], where: Path, gpu: int) -> list[DockOutcome]:
+        seen.append(len(batch))
+        where.mkdir(parents=True, exist_ok=True)
+        if len(batch) > 2:
+            # 4件はメモリ不足で全件失敗する（分割を起こす）
+            return [
+                DockOutcome(compound_id=cid, score=None, error="CUDA out of memory")
+                for cid, _ in batch
+            ]
+        shared = where / "unidock2_pose.sdf"
+        shared.write_text("".join(f"{cid}\n" for cid, _ in batch), encoding="utf-8")
+        return [DockOutcome(compound_id=cid, score=-5.0, pose_path=str(shared)) for cid, _ in batch]
+
+    outcomes = run_batches(
+        compounds,
+        dock=dock,
+        workdir=workdir,
+        gpus=[0],
+        batch_size=4,
+        tuner=BatchTuner(initial=4, cache_path=tmp_path / "tune.json"),
+    )
+    assert seen[0] == 4 and len(seen) > 1, f"分割が起きていない: {seen}"
+    assert len(outcomes) == 4
+    for outcome in outcomes:
+        assert outcome.pose_path is not None, f"{outcome.compound_id} のポーズが無い"
+        body = Path(outcome.pose_path).read_text(encoding="utf-8")
+        assert outcome.compound_id in body, (
+            f"{outcome.compound_id} のポーズが別の化合物のファイルを指している: {body!r}"
+        )

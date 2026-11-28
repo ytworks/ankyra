@@ -290,8 +290,12 @@ def prepare_receptor(
         final = (outdir_override or source.parent) / prepared_filename(source, fmt)
         # **既存のファイルを黙って置き換えない。** `--force` を付けずに
         # `alpha.prepared.pdbqt` が既にある状態で走らせると、前の内容が失われていた。
-        # 置き換えてよいのは、利用者が明示的にそう言った場合だけ。
-        if final.exists() and not force:
+        # 置き換えてよいのは、利用者が明示的にそう言った場合か、
+        # **その実行自身の出力先に書く場合**（`outdir_override`）である。
+        # 後者を保護の対象にすると、`dock --no-cache --resume` が前回自分で作った
+        # 受容体を見つけて終了2になり、再開できなくなる（しかも案内する
+        # `--force` は `dock` に無い）。
+        if final.exists() and not force and outdir_override is None:
             raise InputError(
                 ErrorCode.INVALID_ARGUMENT,
                 f"保存先が既にある: {final}",

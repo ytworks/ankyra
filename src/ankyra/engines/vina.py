@@ -313,10 +313,12 @@ class VinaEngine:
             "cpu_per_worker": self.settings.cpu_per_worker,
             "workers": self.used_workers if self.used_workers is not None else self.workers,
             "seed": self.used_seed,
-            # **Vina 1.2.7 は seed == 0 のとき内部で auto_seed() を呼ぶ。**
-            # 0 をそのまま渡す方針なので（利用者の指定を書き換えない）、
-            # 「この実行は再現しない」ことを機械が読める形で出す
-            "seed_is_auto": self.used_seed == 0,
+            # **Vina 1.2.7 が自動シードを使う条件は2つある。**
+            # シードを渡さない場合（`--seed` 省略）と、`seed == 0` の場合
+            # （内部で `auto_seed()` を呼ぶ）。どちらもその実行は再現しないので、
+            # 機械が読める形で出す。0 を別の値に書き換えることはしない
+            # （利用者が指定した種と実際の種が食い違うため）。
+            "seed_is_auto": self.used_seed is None or self.used_seed == 0,
         }
 
     def dock(
@@ -354,10 +356,11 @@ class VinaEngine:
         # （同じ式を `map_unordered` 側も持っているが、確定済みの値を渡すので
         #   そちらの計算は何もしない）
         self.used_seed = request.seed
-        if request.seed == 0:
+        if request.seed is None or request.seed == 0:
             log.warning(
-                "--seed 0 は Vina では再現しない（seed == 0 のとき auto_seed() が呼ばれる）。"
-                "再現させたいなら 0 以外の整数を指定すること"
+                "この実行の Vina は自動シードを使うので再現しない（%s）。"
+                "再現させたいなら 0 以外の整数を --seed に指定すること",
+                "--seed を指定していない" if request.seed is None else "--seed 0 を指定した",
             )
         requested = self.workers if self.workers is not None else default_workers()
         self.used_workers = max(1, min(requested, len(tasks)))

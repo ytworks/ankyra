@@ -300,7 +300,19 @@ def load_core_atom_mapping(path: str | Path) -> list[dict[str, Any]] | dict[str,
             '{"化合物ID": {...}} の形の辞書にすること。'
             "一覧が化合物数より短ければ、残りは自動計算される",
         )
-    return [item for item in loaded if isinstance(item, dict)]
+    # **要素を取り除かない。** 一覧は位置で化合物に対応するので、
+    # 不正な要素を落とすと後続の対応が別の化合物に移る
+    # （`[null, {...}]` で2番目の対応が1番目の化合物に付いていた）。
+    # `null` は「この化合物は自動計算」の意味として位置ごと残す。
+    for index, item in enumerate(loaded):
+        if item is not None and not isinstance(item, dict):
+            raise InputError(
+                ErrorCode.INVALID_CONFIG_FILE,
+                f"原子対応の {index} 番目が辞書でも null でもない（{type(item).__name__}）",
+                "各要素は化合物1件の対応（辞書）か、自動計算に任せる null にすること。"
+                "要素を取り除くと以降の対応が別の化合物に移るので、ここで止める",
+            )
+    return list(loaded)
 
 
 __all__ = [
@@ -356,6 +368,8 @@ def resolve_core_atom_mapping(
             "化合物リストの行の順に対応させるので、件数を超えないようにすること。"
             '曖昧さを避けるには {"化合物ID": {...}} の形で書くこと',
         )
+    # `null` は辞書に入れない（= 自動計算）。**位置は zip が保つ**ので、
+    # 入れないことで後続がずれることはない
     return {
         compound_id: entry
         for compound_id, entry in zip(compound_ids, loaded, strict=False)

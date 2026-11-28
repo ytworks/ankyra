@@ -77,6 +77,9 @@ RESUME_CRITICAL_KEYS: Final[tuple[str, ...]] = (
     "max_score_cutoff",
     "n_repeat",
     "template_sdf",
+    # 共通骨格の下限は**どの化合物が計算されるか**を変えるので、再開の可否に効く
+    # （下限を変えて再開すると、旧条件で採点した結果がそのまま返っていた）
+    "min_core_atoms",
     "seed",
 )
 

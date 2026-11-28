@@ -42,6 +42,11 @@ class CommandResult:
 
     payload: dict[str, Any]
     exit_code: ExitCode
+    #: このコマンドが**実際に使った**出力先。実行の記録（`run_manifest.json`）を
+    #: どこに書くかはこれで決める。生の引数を見ると、既定値を使った場合に
+    #: 違う場所へ書いてしまう（`prep ligands` が `./prepared` に出しているのに
+    #: 記録はカレントに書かれ、直前の `dock` の記録を上書きしていた）。
+    output_dir: str | None = None
 
 
 def _exit_code_for_failures(*, n_total: int, n_failed: int, max_failure_rate: float) -> ExitCode:
@@ -98,6 +103,8 @@ def run_prep_receptor(
     return CommandResult(
         payload={"receptor": prepared.to_dict(), "n_targets": 1},
         exit_code=ExitCode.OK,
+        # 受容体を実際に置いた場所。記録もそこに書く
+        output_dir=str(Path(prepared.path).parent),
     )
 
 
@@ -188,6 +195,7 @@ def run_prep_ligands(
     n_total = len(library)
     n_failed = len(failures)
     return CommandResult(
+        output_dir=str(target),
         payload={
             "n_input": n_total,
             "n_prepared": n_total - n_failed,

@@ -293,7 +293,7 @@ def run_dock(
         "output": {"results_csv": str(result_path), "progress": str(progress_path)},
     }
     if n_failed == 0:
-        return CommandResult(payload=payload, exit_code=ExitCode.OK)
+        return CommandResult(payload=payload, exit_code=ExitCode.OK, output_dir=str(outdir))
     rate = n_failed / n_total if n_total else 1.0
     if rate > max_failure_rate:
         log.error(
@@ -302,7 +302,7 @@ def run_dock(
             max_failure_rate,
             extra={"failure_rate": rate, "max_failure_rate": max_failure_rate},
         )
-    return CommandResult(payload=payload, exit_code=ExitCode.PARTIAL)
+    return CommandResult(payload=payload, exit_code=ExitCode.PARTIAL, output_dir=str(outdir))
 
 
 class _LigandInputs:

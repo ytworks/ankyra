@@ -179,13 +179,18 @@ def test_defaults_are_filled_in() -> None:
 
 
 def test_libpath_and_pdb_are_required() -> None:
+    """必須の項目が無ければ終了コード2。
+
+    **検査は設定ファイルの合成より後**に行うので、argparse の `required=True`
+    （`SystemExit` を投げる）ではなく本ツールのエラーとして出る。
+    必須項目を `--config` のファイルだけに書けるようにするためにこうしている。
+    """
     for missing in ("--libpath", "--pdb"):
         argv = ["al", "--libpath", "x.csv", "--pdb", "r.pdb"]
         index = argv.index(missing)
         del argv[index : index + 2]
-        with pytest.raises(SystemExit) as caught:
-            run(argv)
-        assert caught.value.code == ExitCode.USAGE
+        code, _ = run(argv)
+        assert code == ExitCode.USAGE, f"{missing} が無いのに終了コードが {code}"
 
 
 # --------------------------------------------------------------------------

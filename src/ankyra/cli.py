@@ -618,7 +618,13 @@ def _handle_prep_ligands(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
 
 
 def _write_result(result: Any, args: argparse.Namespace, stdout: IO[str]) -> None:
-    """結果を標準出力に書く。--json なら1個の JSON だけ。"""
+    """結果を標準出力に書く。--json なら1個の JSON だけ。
+
+    あわせて、コマンドが**実際に使った出力先**を引数の名前空間に控える。
+    実行の記録（`run_manifest.json`）をどこに書くかはこれで決める
+    （引数の値を見ると、既定値を使った場合に違う場所へ書いてしまう）。
+    """
+    args.resolved_output_dir = getattr(result, "output_dir", None)
     if getattr(args, "json_output", False):
         stdout.write(dumps_json(result.payload) + "\n")
         return
@@ -674,6 +680,7 @@ NON_CONFIGURABLE: Final = frozenset(
         "handler",
         "required_values",
         "manifest_dir_attr",
+        "resolved_output_dir",
         "config",
         "json_output",
         "command",
@@ -694,6 +701,29 @@ def _walk_actions(parser: argparse.ArgumentParser) -> list[argparse.Action]:
         if isinstance(action, argparse._SubParsersAction):
             for sub in action.choices.values():
                 collected.extend(_walk_actions(sub))
+    return collected
+
+
+def _selected_actions(args: argparse.Namespace) -> list[argparse.Action]:
+    """いま選ばれているサブコマンドの引数定義だけを返す。
+
+    `args` は `command` にサブコマンド名を持つ（`prep` のように入れ子なら
+    さらに下の名前を持つ）。その parser まで降りてから引数を集める。
+    """
+    parser: argparse.ArgumentParser = build_parser()
+    collected: list[argparse.Action] = list(parser._actions)
+    namespace = vars(args)
+    for level in ("command", "prep_kind"):
+        name = namespace.get(level)
+        if not isinstance(name, str):
+            continue
+        subparsers = [
+            action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+        ]
+        if not subparsers or name not in subparsers[0].choices:
+            break
+        parser = subparsers[0].choices[name]
+        collected.extend(parser._actions)
     return collected
 
 
@@ -745,9 +775,14 @@ def _coerce(value: Any, action: argparse.Action, key: str, path: str) -> Any:
         if isinstance(item, bool):
             raise fail(f"{item!r} は数や文字列として読めない")
         try:
-            return converter(item)
+            converted_item = converter(item)
         except (TypeError, ValueError) as error:
             raise fail(f"{item!r} を変換できない（{error}）") from error
+        # **値が変わる変換は黙って受けない。** `exhaustiveness: 1.9` が
+        # 警告も無く 1 になっていた（指定した値で計算されていない）
+        if isinstance(item, float) and converter is int and converted_item != item:
+            raise fail(f"{item!r} は整数でない（{converted_item} に切り捨てられる）")
+        return converted_item
 
     if action.nargs in (None, "?"):
         converted = one(value)
@@ -793,7 +828,11 @@ def apply_config_file(args: argparse.Namespace, *, argv: Sequence[str] | None = 
         )
 
     explicit = explicit_cli_keys(argv)
-    actions = {action.dest: action for action in _walk_actions(build_parser())}
+    # **選んだサブコマンド自身の引数定義で検証する。** 全サブコマンドを
+    # まとめて集めると、同じ `dest` を持つ引数が互いを上書きする
+    # （`prep ligands` の `--format`（pdbqt/sdf）が `prep receptor` の
+    #   `--format`（pdbqt/dms）を潰し、`fmt: dms` が終了2、`fmt: sdf` が通っていた）。
+    actions = {action.dest: action for action in _selected_actions(args)}
     applied: list[str] = []
     for key, value in file_values.items():
         if key in explicit:
@@ -828,9 +867,6 @@ def require_values(args: argparse.Namespace) -> None:
         )
 
 
-#: 出力先の引数が省略されたときの既定。**処理側の既定に合わせる。**
-MANIFEST_DIR_DEFAULT: Final = {"resultpath": ".", "outdir": "."}
-
 #: 入力ファイルとして記録する引数。内容のハッシュをマニフェストに残す。
 MANIFEST_INPUT_ATTRS: Final = (
     "pdb",
@@ -844,7 +880,12 @@ MANIFEST_INPUT_ATTRS: Final = (
 
 
 def write_run_manifest(
-    args: argparse.Namespace, *, started_at: str, exit_code: int, argv: Sequence[str] | None
+    args: argparse.Namespace,
+    *,
+    directory: str | None,
+    started_at: str,
+    exit_code: int,
+    argv: Sequence[str] | None,
 ) -> None:
     """``run_manifest.json`` を出力先に書く（docs/cli.md §5.4 の約束）。
 
@@ -852,16 +893,16 @@ def write_run_manifest(
     用意してあったのに誰も呼んでおらず、約束していた「入力ハッシュ・版・設定・
     シードを結果から追跡できる」が成り立っていなかった。
 
+    ``directory`` は**コマンドが実際に使った出力先**である（`CommandResult`
+    が返す）。引数の値を見ると、既定値を使った場合に違う場所へ書いてしまう
+    （`prep ligands` は `./prepared` に出しているのに記録はカレントに書かれ、
+    直前の `dock` の記録を上書きしていた）。
+
     書けなくても計算の結果は正しいので、**書けないことで実行を失敗させない**
     （出力先が読み取り専用の場合など）。警告だけ出す。
     """
-    attribute = getattr(args, "manifest_dir_attr", None)
-    if attribute is None or getattr(args, "dry_run", False):
+    if directory is None or getattr(args, "dry_run", False):
         return
-    # **解決後の出力先を使う。** 生の argparse 値は指定されなければ None なので、
-    # `--resultpath` を省略した実行では記録が書かれていなかった
-    # （処理側の既定はカレントディレクトリ）。
-    directory = getattr(args, attribute, None) or MANIFEST_DIR_DEFAULT[attribute]
 
     from ankyra.manifest import start_manifest, write_manifest
 
@@ -956,12 +997,25 @@ def main(argv: Sequence[str] | None = None, *, stdout: IO[str] | None = None) ->
         apply_config_file(args, argv=argv)
         require_values(args)
         code = int(handler(args, out))
-        write_run_manifest(args, started_at=started_at, exit_code=code, argv=argv)
+        write_run_manifest(
+            args,
+            directory=getattr(args, "resolved_output_dir", None),
+            started_at=started_at,
+            exit_code=code,
+            argv=argv,
+        )
         return code
     except AnkyraError as error:
         emit_error(error)
         # 失敗した実行も記録する（どの入力でどう失敗したかを追えるようにする）
-        write_run_manifest(args, started_at=started_at, exit_code=int(error.exit_code), argv=argv)
+        # 失敗した実行も記録する。出力先が決まる前に落ちた場合は書けない
+        write_run_manifest(
+            args,
+            directory=getattr(args, "resolved_output_dir", None),
+            started_at=started_at,
+            exit_code=int(error.exit_code),
+            argv=argv,
+        )
         return int(error.exit_code)
     except KeyboardInterrupt:
         emit_error(
