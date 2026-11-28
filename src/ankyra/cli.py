@@ -125,6 +125,105 @@ def build_parser() -> argparse.ArgumentParser:
     )
     schema.set_defaults(handler=_handle_schema)
 
+    prep = subcommands.add_parser(
+        "prep",
+        allow_abbrev=False,
+        help="受容体と化合物の前処理",
+        description="受容体と化合物を、エンジンが受け取る形式に変換する",
+    )
+    prep_kinds = prep.add_subparsers(dest="prep_kind", metavar="KIND")
+
+    prep_receptor = prep_kinds.add_parser(
+        "receptor",
+        parents=[common],
+        allow_abbrev=False,
+        help="受容体を PDBQT / DMS にしてキャッシュする",
+    )
+    prep_receptor.add_argument("--pdb", required=True, metavar="FILE", help="受容体の PDB")
+    prep_receptor.add_argument(
+        "--format",
+        dest="fmt",
+        choices=("pdbqt", "dms"),
+        default="pdbqt",
+        help="pdbqt は Vina 用、dms は Uni-Dock2 用（既定: pdbqt）",
+    )
+    prep_receptor.add_argument(
+        "--cache-dir",
+        "--cache_dir",
+        dest="cache_dir",
+        metavar="DIR",
+        default=None,
+        help="キャッシュの置き場所（既定は ~/.cache/ankyra）",
+    )
+    prep_receptor.add_argument(
+        "--no-cache",
+        "--no_cache",
+        dest="no_cache",
+        action="store_true",
+        default=None,
+        help="キャッシュを使わない",
+    )
+    prep_receptor.add_argument(
+        "--force",
+        dest="force",
+        action="store_true",
+        default=None,
+        help="キャッシュを無視して作り直す",
+    )
+    prep_receptor.add_argument(
+        "--timeout",
+        dest="timeout_s",
+        type=float,
+        default=None,
+        help="外部コマンドを待つ上限（秒、既定 3600）",
+    )
+    prep_receptor.add_argument(
+        "--dry-run",
+        "--dry_run",
+        dest="dry_run",
+        action="store_true",
+        default=None,
+        help="実行せず、予定と見積りを出す",
+    )
+    prep_receptor.set_defaults(handler=_handle_prep_receptor)
+
+    prep_ligands = prep_kinds.add_parser(
+        "ligands",
+        parents=[common],
+        allow_abbrev=False,
+        help="化合物リストを前処理し、エラー化合物を除いて書き出す",
+    )
+    prep_ligands.add_argument("--libpath", required=True, metavar="FILE", help="化合物リストCSV")
+    prep_ligands.add_argument(
+        "--format",
+        dest="fmt",
+        choices=("pdbqt", "sdf"),
+        default="pdbqt",
+        help="pdbqt は Vina 用（1化合物1ファイル）、sdf は Uni-Dock2 用（1ファイル）",
+    )
+    prep_ligands.add_argument("--idcol", dest="idcol", default="ID", help="ID 列の列名（既定: ID）")
+    prep_ligands.add_argument(
+        "--outdir", dest="outdir", metavar="DIR", default=None, help="出力先（既定: ./prepared）"
+    )
+    prep_ligands.add_argument(
+        "--max-failure-rate",
+        "--max_failure_rate",
+        dest="max_failure_rate",
+        type=float,
+        default=None,
+        help="この割合を超えて失敗したら上限超過として記録する（既定 1.0）",
+    )
+    prep_ligands.add_argument(
+        "--dry-run",
+        "--dry_run",
+        dest="dry_run",
+        action="store_true",
+        default=None,
+        help="実行せず、予定と見積りを出す",
+    )
+    prep_ligands.set_defaults(handler=_handle_prep_ligands)
+    prep.set_defaults(handler=_handle_prep_without_kind)
+
     return parser
 
 
@@ -174,6 +273,72 @@ def _write_doctor_text(report: Any, stdout: IO[str]) -> None:
         stdout.write(f"  [{mark}] {check.name}{version} — {check.detail}\n")
         if check.hint:
             stdout.write(f"          → {check.hint}\n")
+
+
+def _handle_prep_without_kind(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
+    raise UsageError(
+        ErrorCode.MISSING_ARGUMENT,
+        "prep には receptor か ligands を指定する",
+        f"`{PROGRAM_NAME} prep receptor --help` か `{PROGRAM_NAME} prep ligands --help` を見ること",
+    )
+
+
+def _handle_prep_receptor(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
+    from ankyra.prep.commands import run_prep_receptor
+    from ankyra.prep.receptor import DEFAULT_TIMEOUT_S
+
+    result = run_prep_receptor(
+        pdb=args.pdb,
+        fmt=args.fmt,
+        use_cache=not bool(args.no_cache),
+        cache_dir=args.cache_dir,
+        force=bool(args.force),
+        timeout_s=args.timeout_s if args.timeout_s is not None else DEFAULT_TIMEOUT_S,
+        dry_run=bool(args.dry_run),
+    )
+    _write_result(result, args, stdout)
+    return result.exit_code
+
+
+def _handle_prep_ligands(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
+    from ankyra.prep.commands import run_prep_ligands
+
+    result = run_prep_ligands(
+        libpath=args.libpath,
+        outdir=args.outdir or "prepared",
+        fmt=args.fmt,
+        idcol=args.idcol,
+        seed=args.seed,
+        max_failure_rate=(args.max_failure_rate if args.max_failure_rate is not None else 1.0),
+        dry_run=bool(args.dry_run),
+    )
+    _write_result(result, args, stdout)
+    return result.exit_code
+
+
+def _write_result(result: Any, args: argparse.Namespace, stdout: IO[str]) -> None:
+    """結果を標準出力に書く。--json なら1個の JSON だけ。"""
+    if getattr(args, "json_output", False):
+        stdout.write(dumps_json(result.payload) + "\n")
+        return
+    payload = result.payload
+    if payload.get("dry_run"):
+        stdout.write(f"対象 {payload['n_targets']} 件\n")
+        stdout.write(f"見積り {payload['estimated_seconds']} 秒\n")
+        for command in payload["planned_commands"]:
+            stdout.write("  実行予定: " + " ".join(command) + "\n")
+        return
+    for key in ("n_input", "n_prepared", "n_failed"):
+        if key in payload:
+            stdout.write(f"{key}: {payload[key]}\n")
+    if payload.get("failed_by_reason"):
+        stdout.write(f"失敗の理由: {payload['failed_by_reason']}\n")
+    if "receptor" in payload:
+        receptor = payload["receptor"]
+        stdout.write(f"{receptor['format']}: {receptor['path']}（{receptor['tool']}）\n")
+    if "output" in payload:
+        output = payload["output"]
+        stdout.write(f"出力: {output.get('sdf') or output.get('directory')}\n")
 
 
 def _handle_schema(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:

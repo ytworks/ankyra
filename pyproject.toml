@@ -120,5 +120,13 @@ strict = true
 warn_unreachable = true
 # 型情報を出していない科学計算ライブラリ
 [[tool.mypy.overrides]]
-module = ["rdkit.*", "lightgbm.*", "optuna.*", "optuna_integration.*", "sklearn.*", "pynvml.*"]
+module = [
+  "rdkit.*",
+  "lightgbm.*",
+  "optuna.*",
+  "optuna_integration.*",
+  "sklearn.*",
+  "pynvml.*",
+  "meeko.*",
+]
 ignore_missing_imports = true

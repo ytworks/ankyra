@@ -20,10 +20,13 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Final
 
+from ankyra.io.atomic import atomic_write
 from ankyra.logging_setup import get_logger
 
 log = get_logger("prep.ligand")
@@ -42,6 +45,7 @@ class DropReason:
     DISALLOWED_ELEMENT: Final = "disallowed_element"
     EMBED_FAILED: Final = "embed_failed"
     EXCEPTION: Final = "exception"
+    PDBQT_FAILED: Final = "pdbqt_failed"
 
 
 @dataclass(frozen=True)
@@ -237,6 +241,109 @@ def remove_error_compounds(
     return result
 
 
+@dataclass(frozen=True)
+class LigandFiles:
+    """化合物ごとのファイルを書いた結果。"""
+
+    #: 化合物 ID から書いたファイルへの対応。**結果を化合物に戻す鍵になる。**
+    paths: dict[str, Path] = field(default_factory=dict)
+    #: PDBQT 化に失敗した化合物。
+    failed: list[DroppedCompound] = field(default_factory=list)
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+
+def to_pdbqt(ligand: PreparedLigand) -> str:
+    """前処理済みの化合物を PDBQT の文字列にする（Vina の入力形式）。
+
+    Meeko を**ライブラリとして**使う。``mk_prepare_ligand.py`` を subprocess で
+    呼ぶと1件ごとに Python の起動費用（約1秒）がかかるが、ライブラリなら
+    **1件 2.8 ms** である（実測）。1化合物1プロセスで大量に流す設計なので、
+    この差がそのまま全体の所要時間になる。
+
+    Raises:
+        AnkyraError: Meeko が PDBQT を作れなかった場合。理由を添える。
+    """
+    from meeko import MoleculePreparation, PDBQTWriterLegacy
+
+    from ankyra.errors import AnkyraError, ErrorCode
+
+    setups = MoleculePreparation().prepare(ligand.mol)
+    if not setups:
+        raise AnkyraError(
+            ErrorCode.LIGAND_PREPARATION_FAILED,
+            f"Meeko が化合物の準備を返さなかった: {ligand.id}",
+            "その化合物を除いて実行すること",
+            ligand_id=ligand.id,
+        )
+    # write_string は (PDBQT文字列, 成否, エラーメッセージ) の3要素を返す（実測）
+    written = PDBQTWriterLegacy.write_string(setups[0])
+    text, succeeded, message = written[0], written[1], written[2]
+    if not succeeded:
+        raise AnkyraError(
+            ErrorCode.LIGAND_PREPARATION_FAILED,
+            f"Meeko が PDBQT を作れなかった: {ligand.id}: {message}",
+            "その化合物を除いて実行すること",
+            ligand_id=ligand.id,
+        )
+    return str(text)
+
+
+def safe_filename(compound_id: str) -> str:
+    """化合物 ID をファイル名に使える形にする。
+
+    ID はドッキング結果を化合物に対応付ける鍵なので、**潰してはいけない。**
+    記号を ``_`` に置き換えるだけだと ``a/b`` と ``a_b`` が衝突するので、
+    置き換えが起きた場合は元の ID のハッシュを短く付けて区別する。
+    """
+    safe = "".join(ch if (ch.isalnum() or ch in "-_.") else "_" for ch in compound_id)
+    safe = safe.strip("._") or "ligand"
+    if safe != compound_id:
+        digest = hashlib.sha256(compound_id.encode("utf-8")).hexdigest()[:8]
+        safe = f"{safe}-{digest}"
+    return safe
+
+
+def write_pdbqt_files(ligands: Iterable[PreparedLigand], outdir: str | Path) -> LigandFiles:
+    """化合物ごとに1つの PDBQT を書く（Vina は1化合物1ファイルで受け取る）。
+
+    PDBQT 化に失敗した化合物は記録して**続行する**。1件の失敗で全体を止めない
+    （PLAN.md 6.2 の終了コード3の考え方）。
+    """
+    directory = Path(outdir)
+    directory.mkdir(parents=True, exist_ok=True)
+
+    paths: dict[str, Path] = {}
+    failed: list[DroppedCompound] = []
+    for ligand in ligands:
+        target = directory / f"{safe_filename(ligand.id)}.pdbqt"
+        try:
+            text = to_pdbqt(ligand)
+        except Exception as exc:
+            failed.append(
+                DroppedCompound(
+                    id=ligand.id,
+                    smiles=ligand.smiles,
+                    reason=DropReason.PDBQT_FAILED,
+                    detail=f"{type(exc).__name__}: {exc}",
+                )
+            )
+            continue
+        with atomic_write(target, newline="\n") as handle:
+            handle.write(text)
+        paths[ligand.id] = target
+
+    if failed:
+        log.warning(
+            "PDBQT 化に失敗した化合物が %d 件あった（成功 %d 件）",
+            len(failed),
+            len(paths),
+            extra={"n_failed": len(failed), "n_written": len(paths)},
+        )
+    return LigandFiles(paths=paths, failed=failed)
+
+
 def write_sdf(path: str, ligands: Iterable[PreparedLigand]) -> int:
     """前処理済みの化合物を1つの SDF に書く（Uni-Dock2 の入力形式）。
 
@@ -270,9 +377,13 @@ __all__ = [
     "MMFF_MAX_ITERS",
     "DropReason",
     "DroppedCompound",
+    "LigandFiles",
     "LigandPreparationResult",
     "PreparedLigand",
     "prepare_one",
     "remove_error_compounds",
+    "safe_filename",
+    "to_pdbqt",
+    "write_pdbqt_files",
     "write_sdf",
 ]

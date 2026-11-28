@@ -177,7 +177,51 @@ ankyra doctor [--json] [--workdir DIR] [--config FILE] [--log-format {text,json}
 Meeko も Open Babel も無ければ `vina` は `false` になる（バイナリがあっても
 SMILES から計算できないため）。
 
-### 4.2 `ankyra schema [NAME]`
+### 4.2 `ankyra prep receptor`
+
+受容体をエンジンが受け取る形式にして、結果をキャッシュする。
+
+```
+ankyra prep receptor --pdb FILE [--format {pdbqt,dms}] [--cache-dir DIR]
+                     [--no-cache] [--force] [--timeout SEC] [--dry-run] [--json]
+```
+
+| 引数 | 意味 |
+|---|---|
+| `--format` | `pdbqt` は Vina 用、`dms` は Uni-Dock2 用（既定 `pdbqt`） |
+| `--cache-dir` | キャッシュの置き場所（既定 `~/.cache/ankyra`、`ANKYRA_CACHE_DIR` でも指定可） |
+| `--no-cache` / `--force` | キャッシュを使わない / 無視して作り直す |
+| `--timeout` | 外部コマンドを待つ上限（秒、既定 3600） |
+
+既に目的の形式のファイルを渡した場合は何もせず素通しする。
+DMS は Uni-Dock2 では「準備済み」として扱われ、受容体の前処理が飛ぶ
+（`docs/engines.md` §2.11 に実測値がある）。
+
+### 4.3 `ankyra prep ligands`
+
+化合物リストを読み、エラー化合物を除いて、エンジンの入力形式で書き出す。
+
+```
+ankyra prep ligands --libpath FILE [--format {pdbqt,sdf}] [--idcol NAME]
+                    [--outdir DIR] [--max-failure-rate RATE] [--seed N]
+                    [--dry-run] [--json]
+```
+
+| 引数 | 意味 |
+|---|---|
+| `--format` | `pdbqt` は Vina 用（**1化合物1ファイル**）、`sdf` は Uni-Dock2 用（1ファイル） |
+| `--idcol` | ID 列の列名（既定 `ID`） |
+| `--outdir` | 出力先（既定 `./prepared`） |
+| `--seed` | 3次元座標生成のシード。指定すると結果が再現する |
+
+出力の `output.paths` は **ID から書いたファイルへの対応**である。
+ドッキング結果を化合物に戻す鍵になるので、ID に記号が含まれていてファイル名を
+変える必要があった場合も、別の ID が同じ名前にならないようにしている。
+
+エラー化合物（`PLAN.md` 3.3.4）は理由つきで `failed` に出て、**残りは処理を続ける。**
+1件でも失敗したら終了コードは 3 になる。
+
+### 4.4 `ankyra schema [NAME]`
 
 設定と出力の JSON Schema を出す。AI エージェントが自己検査に使う。
 

@@ -220,3 +220,92 @@ def test_rdkit_does_not_flood_stderr(capfd: pytest.CaptureFixture[str]) -> None:
     assert "SMILES Parse Error" not in captured.err
     assert captured.err == "", f"標準エラー出力に漏れている: {captured.err!r}"
     assert captured.out == ""
+
+
+# --------------------------------------------------------------------------
+# PDBQT 化（Vina の入力形式）
+# --------------------------------------------------------------------------
+def test_to_pdbqt() -> None:
+    from ankyra.prep.ligand import to_pdbqt
+
+    lig = prepare_one("CMP-004", "O=C(O)CCCC[C@@H]1SC[C@@H]2NC(=O)N[C@H]12", embed_seed=42)
+    assert isinstance(lig, PreparedLigand)
+    text = to_pdbqt(lig)
+    lines = text.splitlines()
+    assert any(line.startswith("ROOT") for line in lines)
+    assert any(line.startswith("TORSDOF") for line in lines)
+    assert any(line.startswith("ATOM") for line in lines)
+
+
+@pytest.mark.parametrize(
+    ("compound_id", "expected_prefix"),
+    [
+        ("CMP-001", "CMP-001"),
+        ("plain_id.1", "plain_id.1"),
+        ("with/slash", "with_slash-"),
+        ("with space", "with_space-"),
+        ("..", "ligand-"),
+    ],
+)
+def test_safe_filename(compound_id: str, expected_prefix: str) -> None:
+    from ankyra.prep.ligand import safe_filename
+
+    name = safe_filename(compound_id)
+    assert name.startswith(expected_prefix)
+    assert "/" not in name and " " not in name
+
+
+def test_safe_filename_avoids_collisions() -> None:
+    """ID は結果を化合物に対応付ける鍵なので、別の ID が同じ名前になってはいけない。"""
+    from ankyra.prep.ligand import safe_filename
+
+    assert safe_filename("a/b") != safe_filename("a_b")
+    assert safe_filename("a b") != safe_filename("a-b")
+
+
+def test_write_pdbqt_files(tmp_path: Path) -> None:
+    from ankyra.prep.ligand import write_pdbqt_files
+
+    result = remove_error_compounds(
+        [("CMP-001", "CCO"), ("CMP-002", "c1ccccc1"), ("CMP-003", "CCCCO")], embed_seed=5
+    )
+    files = write_pdbqt_files(result.prepared, tmp_path / "pdbqt")
+
+    assert len(files) == 3
+    assert files.failed == []
+    assert set(files.paths) == {"CMP-001", "CMP-002", "CMP-003"}
+    for compound_id, path in files.paths.items():
+        assert path.is_file(), compound_id
+        assert path.read_text(encoding="utf-8").count("ROOT") >= 1
+
+
+def test_write_pdbqt_files_records_failures_and_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """1件の失敗で全体を止めない（終了コード3の考え方）。"""
+    import ankyra.prep.ligand as ligand_module
+
+    result = remove_error_compounds([("A", "CCO"), ("B", "c1ccccc1"), ("C", "CCCCO")], embed_seed=5)
+    original = ligand_module.to_pdbqt
+
+    def flaky(ligand: PreparedLigand) -> str:
+        if ligand.id == "B":
+            raise RuntimeError("わざと失敗させる")
+        return original(ligand)
+
+    monkeypatch.setattr(ligand_module, "to_pdbqt", flaky)
+    files = ligand_module.write_pdbqt_files(result.prepared, tmp_path / "pdbqt")
+
+    assert set(files.paths) == {"A", "C"}, "失敗した1件以外は書かれている"
+    assert [f.id for f in files.failed] == ["B"]
+    assert files.failed[0].reason == "pdbqt_failed"
+    assert "わざと失敗させる" in files.failed[0].detail
+
+
+def test_write_pdbqt_files_leaves_no_temp_files(tmp_path: Path) -> None:
+    from ankyra.prep.ligand import write_pdbqt_files
+
+    result = remove_error_compounds([("A", "CCO")], embed_seed=5)
+    outdir = tmp_path / "pdbqt"
+    write_pdbqt_files(result.prepared, outdir)
+    assert sorted(p.name for p in outdir.iterdir()) == ["A.pdbqt"]
