@@ -1,0 +1,63 @@
+# ankyra の実行例（PLAN.md 段階8）。
+#
+# 想定する使い方は「1回のコマンドを動かす」なので、常駐するサービスは無い。
+# どのサービスも `run` で使う:
+#
+#   docker compose -f docker/compose.yaml run --rm cpu doctor --json
+#   docker compose -f docker/compose.yaml run --rm gpu doctor --json
+#   docker compose -f docker/compose.yaml run --rm cpu \
+#       dock --engine vina --pdb receptor.pdb --libpath compounds.csv \
+#            --boxfile box.csv --resultpath out/ --json
+#
+# `UID` と `GID` を渡すと、出力ファイルが自分のものになる:
+#   UID=$(id -u) GID=$(id -g) docker compose -f docker/compose.yaml build cpu
+#
+# カレントディレクトリが `/work` に見える。入力も出力もそこからの相対パスで書ける。
+
+name: ankyra
+
+x-common: &common
+  # カレントディレクトリを作業場所にする。入出力はすべてこの中で済む
+  volumes:
+    - ..:/work
+    # 受容体の前処理と GPU の投入件数のキャッシュを次回に残す
+    - ankyra-cache:/home/ankyra/.cache
+  working_dir: /work
+  # 1行 JSON のログを混ざらずに読めるようにする
+  tty: false
+  init: true
+
+services:
+  cpu:
+    <<: *common
+    image: ankyra:cpu
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: cpu
+      args:
+        UID: ${UID:-1000}
+        GID: ${GID:-1000}
+
+  gpu:
+    <<: *common
+    image: ankyra:gpu
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: gpu
+      args:
+        UID: ${UID:-1000}
+        GID: ${GID:-1000}
+    # 使う枚数は `ankyra --gpus` ではなくここで決める。コードは枚数に依存しない。
+    # 2枚に絞るなら count: 2、特定の番号なら device_ids: ["0", "1"] に替える。
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  ankyra-cache:

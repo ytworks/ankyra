@@ -1,0 +1,196 @@
+# ankyra の CI（PLAN.md 段階8）。
+#
+# 走らせるもの:
+#   test  : ruff / mypy --strict / CPU で動くテスト一式
+#   image : cpu と gpu のイメージを組み、main と版のタグでは GHCR に publish
+#
+# **GPU を要するテストは CI では走らない。** GitHub の走らせ手に GPU が無いので、
+# `gpu` / `multigpu` の印がついたテストは実機で別に走らせる（README 参照）。
+#
+# 行動（action）は版のタグではなくコミットで固定する。タグは差し替えられる。
+
+name: ci
+
+on:
+  push:
+    branches: [main, implementation]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      # LightGBM の wheel は同梱していない OpenMP ランタイムを要求する
+      # （docs/engines.md §3）。無いと import の時点で落ちる。
+      - name: OpenMP ランタイムを入れる
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgomp1
+
+      - name: 依存を入れる
+        run: uv sync --frozen
+
+      # Vina を入れておく。入れないと「実物の Vina と実物のモデルで通す」テスト
+      # （印 `slow`、3件で約23秒）が**黙って飛ばされる**。sha256 は Dockerfile と
+      # 同じ値で、根拠は docs/engines.md §1.2。
+      - name: Vina 1.2.7 を入れる
+        run: |
+          url=https://github.com/forlilab/AutoDock-Vina/releases/download/v1.2.7
+          curl -fsSL --retry 4 --retry-delay 3 -o /tmp/vina "$url/vina_1.2.7_linux_x86_64"
+          echo "f31f774f723bba7bbe6e9d1c47577020eea9a8da16424284c043d22593570644  /tmp/vina" \
+            | sha256sum -c -
+          chmod 0755 /tmp/vina
+          sudo mv /tmp/vina /usr/local/bin/vina
+          vina --version
+
+      # 飛ばされていないことを、テストが見るのと同じ条件で確かめる
+      - name: 実物の経路のテストの前提が揃っている
+        run: |
+          command -v vina
+          uv run python -c "
+          import shutil, sys
+          for name in ('vina', 'mk_prepare_receptor.py', 'mk_prepare_ligand.py'):
+              path = shutil.which(name)
+              print(f'{name}: {path}')
+              if path is None:
+                  sys.exit(f'{name} が無いので実物の経路のテストが飛ばされてしまう')
+          "
+
+      - name: ruff（書式と規約）
+        run: |
+          uv run ruff format --check .
+          uv run ruff check .
+
+      # 対象（src/ankyra と tests）と strict は pyproject.toml に書いてある
+      - name: mypy
+        run: uv run mypy
+
+      # 3章の不変条件の検査（照合用実装・ゴールデン・乱数の消費順序）はここに入る。
+      # ゴールデンの更新は環境変数でしか行えず、更新すると必ず失敗するので
+      # CI で黙って書き換わることはない。
+      - name: テスト（CPU で動くものすべて）
+        run: uv run pytest -m "not gpu and not multigpu and not legacy_compare" -q
+
+      - name: 組み上がったコマンドが動く
+        run: |
+          uv run ankyra --version
+          uv run ankyra schema > /dev/null
+          # エンジンが1つも入っていない走らせ手なので終了コードは4になる。
+          # 終了コードまで確かめないと「doctor が何も検査していない」状態を見逃す。
+          code=0
+          uv run ankyra doctor --json > doctor.json || code=$?
+          test "$code" = 4 || { echo "終了コードが 4 でなく $code"; exit 1; }
+          python3 -c "
+          import json
+          d = json.load(open('doctor.json'))
+          assert d['ok'] is True, d                      # 必須の検査は通る
+          assert d['capabilities'] == {'vina': False, 'unidock2': False}, d['capabilities']
+          "
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [cpu, gpu]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # gpu のイメージは Uni-Dock2 の環境（3.3 GB）と CUDA のランタイムが入るので、
+      # 走らせ手の既定の空き（約14 GB）では足りない。使わないものを消して場所を作る。
+      - name: 場所を作る（gpu のみ）
+        if: matrix.target == 'gpu'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /usr/lib/jvm
+          df -h /
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: GHCR に入る
+        # pull request では publish しない（他人の分岐から押せてしまうため）
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 版を取る
+        id: version
+        run: |
+          version=$(grep -m1 '^version = ' pyproject.toml | cut -d'"' -f2)
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "版: ${version}"
+
+      # タグの付け方（cpu と gpu で分ける）:
+      #   :cpu            :gpu            最新
+      #   :cpu-0.1.0      :gpu-0.1.0      版
+      #   :cpu-<SHA>      :gpu-<SHA>      コミット
+      #   :latest                         cpu を既定とする別名
+      - name: タグと注記を決める
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=${{ matrix.target }}
+            type=raw,value=${{ matrix.target }}-${{ steps.version.outputs.version }}
+            type=raw,value=${{ matrix.target }}-{{sha}}
+            type=raw,value=latest,enable=${{ matrix.target == 'cpu' && github.ref == 'refs/heads/main' }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+
+      - name: 組んで（main と版のタグなら）押す
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: ${{ matrix.target }}
+          # 1枚のイメージとして出す。arm64 では Vina も Uni-Dock2 も配布が無い
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+
+      # 押した（または読み込んだ）イメージが本当に動くことを確かめる。
+      # cpu は Vina が使えるので終了コード0、gpu は GPU が無い走らせ手なので
+      # Vina だけが使える状態（これも0）。
+      - name: イメージの中で doctor を走らせる
+        run: |
+          image=$(echo "${{ steps.meta.outputs.tags }}" | head -n1)
+          # pull request では load: true で手元にあるので取りに行かない
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            docker pull "$image"
+          fi
+          docker run --rm "$image" doctor --json | tee doctor.json
+          python3 -c "
+          import json
+          d = json.load(open('doctor.json'))
+          assert d['ok'] is True, d
+          assert d['capabilities']['vina'] is True, d['capabilities']
+          print('使えるエンジン:', d['capabilities'])
+          "

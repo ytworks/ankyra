@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from ankyra.errors import EnvironmentNotReady, ExitCode
 from ankyra.prep.cache import (
     CACHE_DIR_VAR,
     PrepCache,
@@ -149,3 +150,24 @@ def test_clear_and_size(tmp_path: Path) -> None:
 def test_clear_on_missing_root(tmp_path: Path) -> None:
     assert PrepCache(tmp_path / "absent").clear() == 0
     assert PrepCache(tmp_path / "absent").size_bytes() == 0
+
+
+def test_unwritable_cache_dir_says_what_to_do(tmp_path: Path) -> None:
+    """書けない置き場所は終了コード4と、環境変数の名前つきの助言で説明する。
+
+    Docker で `/work` が別の利用者のものだと実際に起きる。素の PermissionError が
+    「予期しないエラー」として出ると、次に何をすればいいか分からない。
+    """
+    readonly = tmp_path / "readonly"
+    readonly.mkdir()
+    readonly.chmod(0o500)
+    try:
+        cache = PrepCache(readonly / "cache")
+        entry = cache.entry(inputs=[write(tmp_path / "r.pdb", "ATOM\n")], settings={})
+        with pytest.raises(EnvironmentNotReady) as caught:
+            cache.prepare_directory(entry, meta={})
+    finally:
+        readonly.chmod(0o700)
+
+    assert caught.value.exit_code == ExitCode.ENVIRONMENT
+    assert CACHE_DIR_VAR in caught.value.hint, "どの環境変数を直せばいいかを言う"

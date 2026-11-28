@@ -62,6 +62,7 @@ class ErrorCode:
     DEPENDENCY_NOT_FOUND: Final = "dependency_not_found"
     NO_GPU: Final = "no_gpu"
     WORKDIR_NOT_WRITABLE: Final = "workdir_not_writable"
+    CACHE_DIR_NOT_WRITABLE: Final = "cache_dir_not_writable"
 
     # 実行
     LIGAND_PREPARATION_FAILED: Final = "ligand_preparation_failed"

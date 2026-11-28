@@ -294,16 +294,29 @@ class BatchTuner:
         return self.current
 
     def save(self) -> None:
-        """学習した件数を書き出す。"""
+        """学習した件数を書き出す。
+
+        **書けなくても実行は止めない。** これは次回を速くするためだけの記録で、
+        結果には影響しない。キャッシュの置き場所に書けない環境（読み取り専用で
+        マウントした ``/work`` など）でドッキングそのものを失敗させるのは不当。
+        """
         if self.cache_path is None:
             return
         self._records[self.key] = self.current
-        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
         from ankyra.io.atomic import atomic_write
 
-        with atomic_write(self.cache_path) as handle:
-            handle.write(
-                json.dumps(self._records, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            with atomic_write(self.cache_path) as handle:
+                handle.write(
+                    json.dumps(self._records, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+                )
+        except OSError as error:
+            log.warning(
+                "投入件数のキャッシュを書けないので記録しない: %s（%s）",
+                self.cache_path,
+                error.strerror or error,
+                extra={"path": str(self.cache_path)},
             )
 
     def _load(self) -> dict[str, Any]:

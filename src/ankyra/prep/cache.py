@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from ankyra import ENV_PREFIX, PROGRAM_NAME
+from ankyra.errors import EnvironmentNotReady, ErrorCode
 from ankyra.io.atomic import atomic_write
 from ankyra.logging_setup import get_logger
 
@@ -46,6 +47,26 @@ def cache_root() -> Path:
     if base:
         return Path(base).expanduser() / PROGRAM_NAME
     return Path.home() / ".cache" / PROGRAM_NAME
+
+
+def ensure_directory(path: Path) -> Path:
+    """キャッシュのディレクトリを作る。作れない理由を終了コード4で説明する。
+
+    書き込めない場所を指していることは実際に起きる（Docker の ``/work`` が別の
+    利用者のものだった場合など）。素の ``PermissionError`` を上げると「予期しない
+    エラー」になって次に何をすればいいか分からないので、ここで言い換える。
+    """
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise EnvironmentNotReady(
+            ErrorCode.CACHE_DIR_NOT_WRITABLE,
+            f"キャッシュのディレクトリを作れない: {path}（{error.strerror or error}）",
+            f"{CACHE_DIR_VAR} に書き込めるディレクトリを指すこと。"
+            f"既定は ~/.cache/{PROGRAM_NAME} で、Docker では /work が"
+            f"別の利用者のものである場合がある",
+        ) from error
+    return path
 
 
 def file_sha256(path: str | Path) -> str:
@@ -109,7 +130,7 @@ class PrepCache:
 
     def prepare_directory(self, entry: CacheEntry, *, meta: dict[str, Any]) -> Path:
         """キャッシュの置き場所を作り、何から作ったかを記録する。"""
-        entry.directory.mkdir(parents=True, exist_ok=True)
+        ensure_directory(entry.directory)
         with atomic_write(entry.path("meta.json")) as handle:
             handle.write(
                 json.dumps({"key": entry.key, **meta}, ensure_ascii=False, sort_keys=True, indent=2)
@@ -122,7 +143,7 @@ class PrepCache:
 
         一時ファイルに写してから差し替えるので、途中で落ちても壊れたファイルが残らない。
         """
-        entry.directory.mkdir(parents=True, exist_ok=True)
+        ensure_directory(entry.directory)
         target = entry.path(name)
         temporary = entry.path(f".{name}.incoming")
         shutil.copyfile(source, temporary)
@@ -154,5 +175,6 @@ __all__ = [
     "PrepCache",
     "cache_key",
     "cache_root",
+    "ensure_directory",
     "file_sha256",
 ]

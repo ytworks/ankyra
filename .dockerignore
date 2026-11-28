@@ -1,0 +1,10 @@
+# ビルドの文脈に送るのは pyproject.toml / uv.lock / README.md / LICENSE / src/ だけでよい。
+# 既定で全部除外し、必要なものだけ戻す。これを忘れると .venv や .git が丸ごと送られる。
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!src
+src/**/__pycache__
+src/**/*.pyc

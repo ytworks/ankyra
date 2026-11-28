@@ -10,6 +10,57 @@ AIエージェントが直接操作することを前提にしたドッキング
 
 結合自由エネルギー計算（GBSA / FEP / MM-PBSA）はスコープ外である。
 
+## 1行で動かす
+
+公式イメージには Vina が入っているので、何も導入しなくてもドッキングが走る。
+
+```bash
+docker run --rm -v "$PWD:/work" ghcr.io/ytworks/ankyra:cpu \
+  dock --engine vina --pdb receptor.pdb --libpath compounds.csv --boxfile box.csv \
+       --resultpath out/ --json
+```
+
+GPU（Uni-Dock2）を使う場合:
+
+```bash
+docker run --rm --gpus all -v "$PWD:/work" ghcr.io/ytworks/ankyra:gpu \
+  dock --engine unidock2 --pdb receptor.pdb --libpath compounds.csv --boxfile box.csv \
+       --resultpath out/ --gpus all --json
+```
+
+能動学習は `al` を使う。引数の一覧は `docs/cli.md` §4 にある。
+
+```bash
+docker run --rm --gpus all -v "$PWD:/work" ghcr.io/ytworks/ankyra:gpu \
+  al --libpath library.csv --pdb receptor.pdb --boxfile box.csv \
+     --sf-name unidock2 --sample-num 500 --max-iter 10 --resultpath out/ --seed 0 --json
+```
+
+まず `doctor` を叩けば、そのイメージでどのエンジンが使えるかが1個の JSON で返る。
+
+```bash
+docker run --rm ghcr.io/ytworks/ankyra:cpu doctor --json
+```
+
+### 書き込み先の所有者を合わせる
+
+イメージの中の利用者は UID/GID 1000 である。`-v "$PWD:/work"` で書いた出力を
+自分のものにしたい場合は、自分の UID/GID で組み直す。
+
+```bash
+docker build -f docker/Dockerfile --target cpu \
+  --build-arg UID=$(id -u) --build-arg GID=$(id -g) -t ankyra:cpu .
+```
+
+受容体の前処理と GPU の投入件数のキャッシュは `~/.cache/ankyra`（イメージの中では
+`/home/ankyra/.cache`）に置く。次の実行に残したければそこに名前つきの置き場所を割り当てる。
+
+```bash
+docker run --rm -v ankyra-cache:/home/ankyra/.cache -v "$PWD:/work" ankyra:cpu ...
+```
+
+`docker/compose.yaml` にも同じことを書いた例がある。
+
 ## 設計の前提
 
 利用者は人間ではなく AI エージェントである。したがって、
@@ -26,6 +77,7 @@ AIエージェントが直接操作することを前提にしたドッキング
 | `PLAN.md` | 実装計画。能動学習の不変条件（3章）はここが唯一の出典 |
 | `docs/engines.md` | 外部エンジンの**実機で確認した**仕様。確認日・版・実出力つき |
 | `docs/cli.md` | コマンド仕様、設定の優先順位、再現性の限界 |
+| `docs/model.md` | 予測モデル（3.3.6）の実測値。スレッド数・`optuna_seed`・`time_budget` |
 
 ## 開発
 
@@ -40,9 +92,32 @@ uv run mypy
 GPU を使うテストは印で分かれている。実行には GPU と Uni-Dock2 の導入が必要である。
 
 ```bash
-uv run pytest -m "not gpu and not multigpu"   # CI で回すもの
+uv run pytest -m "not gpu and not multigpu and not legacy_compare"   # CI で回すもの
 uv run pytest -m gpu                          # GPU 1枚
 uv run pytest -m multigpu                     # GPU 2枚
+```
+
+`slow` の印がついた3件は**実物の Vina と実物の予測モデル**で通す（約23秒）。
+`vina` と Meeko の実行ファイルが PATH に無いと**黙って飛ばされる**ので、
+この3件を走らせたいときは PATH を確認すること。
+
+### GPU のテストを実機で走らせる
+
+Uni-Dock2 を導入した環境が必要である（導入手順と確認済みの版は `docs/engines.md` §2.1）。
+
+```bash
+# 1枚
+CUDA_VISIBLE_DEVICES=0   uv run pytest -m gpu -v
+# 2枚
+CUDA_VISIBLE_DEVICES=0,1 uv run pytest -m multigpu -v
+# 測定の前後で GPU を掴んだままのプロセスが残っていないことを確かめる
+nvidia-smi
+```
+
+イメージの中で動かす場合は、組んだイメージをそのまま使える。
+
+```bash
+docker run --rm --gpus '"device=0,1"' -v "$PWD:/work" ankyra:gpu doctor --json
 ```
 
 ## 注意
@@ -51,5 +126,5 @@ uv run pytest -m multigpu                     # GPU 2枚
 含まれており（`PLAN.md` 3.3.3）、`-O` はそれを削除してしまう。
 
 能動学習は `numpy.random` のグローバル乱数状態を使う（`PLAN.md` 3.3.1 / 3.3.3）。
-このため**実モデルを使う能動学習は `--seed` を固定しても全体が再現しない。**
-詳細と理由は `docs/cli.md` に書いてある。
+**`--seed` を指定すれば能動学習は再現する**（実測。3.3.6 の学習経路が乱数状態を
+一切消費しないことを確認した）。再現しない条件は `docs/cli.md` §3 に挙げてある。

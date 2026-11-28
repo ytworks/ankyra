@@ -213,6 +213,51 @@ micromamba create -n ud2 \
 `pdbfixer-1.12`、`mdanalysis-2.9.0`、`msys_viparr_lpsolve55-1.7.359`、`pathos-0.3.5`、`scikit-learn-1.7.2`。
 **環境サイズは 3.3 GB。**
 
+#### 2.1.1 平文 HTTP で来るのは3パッケージだけ（確認日 2026-11-28）
+
+`--dry-run` で解決結果を数えた。**199 パッケージのうち、この平文チャンネルから来るのは3つだけ**で、
+残り196は conda-forge（HTTPS）から来る。固定して検証する必要があるのはこの3つ。
+
+```
+unidock2-0.6.3-cuda13_py310_2.conda               57223f7d7f08f4ec1493be3d0a588e173c472bdf647752f5c93857bce5ab91a0   8819112
+ambertools_stable-22.5-py310hf0f9f84_0.tar.bz2    958e8949611e1da7424b236dc994585f74506553d16aa4f7089c1ebc67cd1fd0  106157262
+msys_viparr_lpsolve55-1.7.359-py310h1eb418a_4.tar.bz2  ead5ba97f73aec73bdc9874446081bb0ea90811affa6e8996a97dc558133b6da   62039024
+```
+
+3つとも直接 `curl` して自分で sha256 を計算し、repodata の値と一致することを確かめた。
+`docker/Dockerfile` の gpu 段はこの値を持っていて、導入の直前に照合する。
+
+#### 2.1.2 検証で**できなかった**こと2つ（どちらも実際に試した）
+
+段階8で Dockerfile を書くときに2回失敗した。どちらも同じ罠に当たる人が出るので記録する。
+
+1. **検証した手元のファイルから導入することはできない。**
+   `micromamba create -c conda-forge ./unidock2-0.6.3-cuda13_py310_2.conda python=3.10` は
+   成功するが、**依存を解決しない**。入るのは 26 パッケージだけ（正しくは 199）で、
+   `rdkit` も `ambertools_stable` も `openmm` も入らない。エラーも警告も出ないので、
+   壊れた unidock2 が黙って入る。**この方法は使ってはいけない。**
+
+2. **導入後に `ud2` バイナリの sha256 を照合することはできない。**
+   パッケージの `info/paths.json` が、この 37 MB のバイナリについて
+   `"file_mode": "binary"` と `prefix_placeholder`（`/usr/share/miniconda/envs/conda-build/...`
+   で始まる 255 文字の埋め草）を宣言している。conda は導入時にこの埋め込み文字列を
+   実際の導入先のパスに書き換えるので、**導入後の中身は書庫の中身と必ず違う**。
+   最初に書いた Dockerfile はこれを照合しようとしてビルドが落ちた（落ちたのは正しい）。
+
+   ```
+   書庫の中（info/paths.json の sha256 とも一致）:
+     7d47dde1659c6af388c1c5c13c0557e2e1ea7e1f17672db65d95c60c336e62a4  (37650232 B)
+   導入後: 上と一致しない
+   ```
+
+   **大きさは変わらない**（埋め草が長い文字列で確保されているため）。そこで Dockerfile は
+   導入後には大きさ（37,650,232 B）と `unidock2 --version` の出力だけを照合する。
+
+3. **`ud2` バイナリの実行は、組む側の機械に GPU が無いと試せない。**
+   CUDA の driver 側のライブラリは実行時に差し込まれるものなので、ビルド中には無い。
+   Dockerfile では `unidock2 --version`（Python 側）までにとどめ、`ud2` 自体の実行は
+   実機での確認に回す。
+
 **`pixi` は README に記載が無い。** 指示書5.2 の「pixi を使ったビルド」は（少なくとも 0.6.3 では）該当しない。
 
 ### 2.2 版（実出力）
