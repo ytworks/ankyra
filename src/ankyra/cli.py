@@ -224,6 +224,133 @@ def build_parser() -> argparse.ArgumentParser:
     prep_ligands.set_defaults(handler=_handle_prep_ligands)
     prep.set_defaults(handler=_handle_prep_without_kind)
 
+    dock = subcommands.add_parser(
+        "dock",
+        parents=[common],
+        allow_abbrev=False,
+        help="ドッキングを実行する",
+        description="受容体と化合物リストを受け取り、指定したエンジンでドッキングする",
+    )
+    dock.add_argument(
+        "--engine",
+        "--sf-name",
+        "--sf_name",
+        dest="engine",
+        default="vina",
+        help="vina か unidock2（unidock は unidock2 の別名）",
+    )
+    dock.add_argument("--pdb", required=True, metavar="FILE", help="受容体の PDB")
+    dock.add_argument("--libpath", required=True, metavar="FILE", help="化合物リストCSV")
+    dock.add_argument(
+        "--center",
+        nargs=3,
+        type=float,
+        default=None,
+        metavar=("X", "Y", "Z"),
+        help="ボックス中心（3値）",
+    )
+    dock.add_argument(
+        "--size",
+        nargs=3,
+        type=float,
+        default=None,
+        metavar=("DX", "DY", "DZ"),
+        help="ボックスの各辺の長さ（3値）。既定値は無い",
+    )
+    dock.add_argument("--boxfile", default=None, metavar="FILE", help="ボックスファイル（CSV）")
+    dock.add_argument("--idcol", default="ID", help="ID 列の列名（既定: ID）")
+    dock.add_argument(
+        "--resultpath",
+        dest="resultpath",
+        default=None,
+        metavar="DIR",
+        help="出力先ディレクトリ（既定: .）",
+    )
+    dock.add_argument(
+        "--exhaustiveness",
+        type=int,
+        default=None,
+        help="探索の強さ（Vina の既定は 8）。--num-modes と --cpu-per-worker とは独立",
+    )
+    dock.add_argument(
+        "--num-modes",
+        "--num_modes",
+        dest="num_modes",
+        type=int,
+        default=None,
+        help="出力するポーズ数（Vina の既定は 9）",
+    )
+    dock.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="同時に走らせるプロセス数（既定は物理コア数）",
+    )
+    dock.add_argument(
+        "--cpu-per-worker",
+        "--cpu_per_worker",
+        dest="cpu_per_worker",
+        type=int,
+        default=None,
+        help="1プロセスが使うスレッド数（既定 1）",
+    )
+    dock.add_argument(
+        "--is-dump",
+        "--is_dump",
+        dest="dump_poses",
+        action="store_true",
+        default=None,
+        help="ポーズファイルを保存する",
+    )
+    dock.add_argument(
+        "--template-sdf",
+        "--template_sdf",
+        dest="template_sdf",
+        default=None,
+        metavar="FILE",
+        help="テンプレートドッキングの参照化合物（Uni-Dock2 のみ）",
+    )
+    dock.add_argument(
+        "--max-failure-rate",
+        "--max_failure_rate",
+        dest="max_failure_rate",
+        type=float,
+        default=None,
+        help="この割合を超えて失敗したら記録する（既定 1.0）",
+    )
+    dock.add_argument(
+        "--resume",
+        dest="resume",
+        action="store_true",
+        default=None,
+        help="完了済みの化合物を再計算しない",
+    )
+    dock.add_argument(
+        "--no-cache",
+        "--no_cache",
+        dest="no_cache",
+        action="store_true",
+        default=None,
+        help="受容体のキャッシュを使わない",
+    )
+    dock.add_argument(
+        "--cache-dir",
+        "--cache_dir",
+        dest="cache_dir",
+        default=None,
+        metavar="DIR",
+        help="キャッシュの置き場所",
+    )
+    dock.add_argument(
+        "--dry-run",
+        "--dry_run",
+        dest="dry_run",
+        action="store_true",
+        default=None,
+        help="実行せず、予定と見積りを出す",
+    )
+    dock.set_defaults(handler=_handle_dock)
+
     return parser
 
 
@@ -273,6 +400,35 @@ def _write_doctor_text(report: Any, stdout: IO[str]) -> None:
         stdout.write(f"  [{mark}] {check.name}{version} — {check.detail}\n")
         if check.hint:
             stdout.write(f"          → {check.hint}\n")
+
+
+def _handle_dock(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
+    from ankyra.engines.commands import run_dock
+
+    result = run_dock(
+        engine=args.engine,
+        pdb=args.pdb,
+        libpath=args.libpath,
+        center=args.center,
+        size=args.size,
+        boxfile=args.boxfile,
+        resultpath=args.resultpath or ".",
+        idcol=args.idcol,
+        exhaustiveness=args.exhaustiveness,
+        num_modes=args.num_modes,
+        workers=args.workers,
+        cpu_per_worker=args.cpu_per_worker,
+        seed=args.seed,
+        dump_poses=bool(args.dump_poses),
+        max_failure_rate=(args.max_failure_rate if args.max_failure_rate is not None else 1.0),
+        resume=bool(args.resume),
+        use_cache=not bool(args.no_cache),
+        cache_dir=args.cache_dir,
+        template_sdf=args.template_sdf,
+        dry_run=bool(args.dry_run),
+    )
+    _write_result(result, args, stdout)
+    return result.exit_code
 
 
 def _handle_prep_without_kind(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
@@ -336,9 +492,19 @@ def _write_result(result: Any, args: argparse.Namespace, stdout: IO[str]) -> Non
     if "receptor" in payload:
         receptor = payload["receptor"]
         stdout.write(f"{receptor['format']}: {receptor['path']}（{receptor['tool']}）\n")
+    for key in ("n_docked", "n_resumed"):
+        if key in payload:
+            stdout.write(f"{key}: {payload[key]}\n")
+    if "summary" in payload:
+        summary = payload["summary"]
+        stdout.write(f"最良スコア: {summary.get('best_score')}\n")
     if "output" in payload:
         output = payload["output"]
-        stdout.write(f"出力: {output.get('sdf') or output.get('directory')}\n")
+        stdout.write(
+            "出力: "
+            + str(output.get("results_csv") or output.get("sdf") or output.get("directory"))
+            + "\n"
+        )
 
 
 def _handle_schema(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
