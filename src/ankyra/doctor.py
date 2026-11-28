@@ -379,31 +379,100 @@ def check_ligand_preparation() -> list[Check]:
     return checks
 
 
+#: 検査する Python パッケージ: 配布名 -> (import する名前, 導入コマンド)
+_REQUIRED_PACKAGES: Final[dict[str, tuple[str, str]]] = {
+    "rdkit": ("rdkit", "pip install rdkit"),
+    "lightgbm": ("lightgbm", "pip install lightgbm"),
+    "optuna": ("optuna", "pip install optuna"),
+    "optuna-integration": (
+        "optuna_integration",
+        "pip install 'optuna-integration[lightgbm]'",
+    ),
+    "scikit-learn": ("sklearn", "pip install scikit-learn"),
+    "numpy": ("numpy", "pip install numpy"),
+    "pandas": ("pandas", "pip install pandas"),
+}
+
+#: OpenMP ランタイムが見つからないときの直し方。
+_OPENMP_REMEDIATION: Final[dict[str, str]] = {
+    "Linux": "apt-get install -y libgomp1   （または dnf install libgomp）",
+    "Darwin": "brew install libomp",
+}
+
+
+def _looks_like_openmp_failure(message: str) -> bool:
+    lowered = message.lower()
+    return any(token in lowered for token in ("libomp", "libgomp", "omp.dll", "openmp"))
+
+
 def check_python_packages() -> list[Check]:
-    """RDKit / LightGBM / Optuna などの版。能動学習に必須のもの。"""
-    required = {
-        "rdkit": "pip install rdkit",
-        "lightgbm": "pip install lightgbm",
-        "optuna": "pip install optuna",
-        "optuna-integration": "pip install 'optuna-integration[lightgbm]'",
-        "scikit-learn": "pip install scikit-learn",
-        "numpy": "pip install numpy",
-        "pandas": "pip install pandas",
-    }
+    """RDKit / LightGBM / Optuna などの版。能動学習に必須のもの。
+
+    **版が取れるだけでは足りないので、実際に import して確かめる。**
+    LightGBM の wheel は同梱していない OpenMP ランタイム（Linux なら
+    ``libgomp.so.1``）にリンクしており、pip / uv は何も言わずに入れる。
+    失敗するのは最初の import のときで、しかも何をすればよいか分からない
+    dlopen のエラーになる。``importlib.metadata`` だけを見ると
+    「入っているのに動かない」状態を OK と報告してしまう。
+    """
     checks: list[Check] = []
-    for distribution, install in required.items():
+    for distribution, (module_name, install) in _REQUIRED_PACKAGES.items():
         version = _package_version(distribution)
+        if version is None:
+            checks.append(
+                Check(
+                    name=distribution,
+                    status="missing",
+                    requirement="required",
+                    detail=f"{distribution} が入っていない",
+                    hint=install,
+                )
+            )
+            continue
+
+        failure = _import_failure(module_name)
+        if failure is None:
+            checks.append(
+                Check(
+                    name=distribution,
+                    status="ok",
+                    requirement="required",
+                    detail="能動学習に必要。import できることも確認した",
+                    version=version,
+                )
+            )
+            continue
+
+        hint = install
+        if _looks_like_openmp_failure(failure):
+            hint = _OPENMP_REMEDIATION.get(
+                platform.system(), "この環境向けの OpenMP ランタイムを入れること"
+            )
         checks.append(
             Check(
                 name=distribution,
-                status="ok" if version else "missing",
+                status="error",
                 requirement="required",
-                detail="能動学習に必要" if version else f"{distribution} が入っていない",
+                detail=f"{distribution} {version} は入っているが import できない",
                 version=version,
-                hint=None if version else install,
+                output=failure,
+                hint=hint,
             )
         )
     return checks
+
+
+def _import_failure(module_name: str) -> str | None:
+    """``module_name`` を import してみて、失敗したらその理由を返す。"""
+    import importlib
+
+    try:
+        importlib.import_module(module_name)
+    except BaseException as exc:
+        # native ライブラリの読み込み失敗は ImportError だけでなく OSError や
+        # その他何でも起こりうるので、広く捕まえて理由をそのまま返す。
+        return f"{type(exc).__name__}: {exc}"
+    return None
 
 
 def collect_gpus() -> tuple[list[GpuInfo], str | None, str | None, Check]:

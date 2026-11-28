@@ -131,6 +131,43 @@ def test_doctor_missing_items_carry_a_hint() -> None:
             assert check["hint"], f"{check['name']} に hint が無い"
 
 
+def test_doctor_detects_installed_but_unimportable_package(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """版が取れるだけでは OK と報告しない。
+
+    LightGBM の wheel は同梱していない OpenMP ランタイムにリンクしており、
+    pip / uv は何も言わずに入れる。失敗するのは最初の import のときなので、
+    importlib.metadata だけを見ると「入っているのに動かない」を OK と答えてしまう。
+    """
+    from ankyra import doctor as doctor_module
+
+    def fake_import_failure(module_name: str) -> str | None:
+        if module_name == "lightgbm":
+            return "OSError: libgomp.so.1: cannot open shared object file"
+        return None
+
+    monkeypatch.setattr(doctor_module, "_import_failure", fake_import_failure)
+    code, stdout = run(["doctor", "--json"])
+    payload = json.loads(stdout)
+
+    lightgbm = next(c for c in payload["checks"] if c["name"] == "lightgbm")
+    assert lightgbm["status"] == "error"
+    assert lightgbm["version"], "版は取れているので記録する"
+    assert "libgomp" in str(lightgbm["output"]), "読み込み失敗の理由をそのまま残す"
+    assert "libgomp1" in str(lightgbm["hint"]), "OpenMP の直し方を hint に出す"
+    assert payload["ok"] is False, "required が欠けているので ok は False"
+    assert code == ExitCode.ENVIRONMENT
+
+
+def test_openmp_failure_is_recognised() -> None:
+    from ankyra.doctor import _looks_like_openmp_failure
+
+    assert _looks_like_openmp_failure("OSError: libgomp.so.1: cannot open shared object file")
+    assert _looks_like_openmp_failure("ImportError: libomp.dylib not found")
+    assert not _looks_like_openmp_failure("ModuleNotFoundError: No module named 'lightgbm'")
+
+
 def test_doctor_text_mode_writes_to_stdout() -> None:
     code, stdout = run(["doctor"])
     assert PROGRAM_NAME in stdout
