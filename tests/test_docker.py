@@ -34,6 +34,11 @@ def dockerfile() -> str:
     return DOCKERFILE.read_text(encoding="utf-8")
 
 
+def without_comments(text: str) -> str:
+    """注釈の行を落とす。実際に走る部分だけを検査するため。"""
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
 def stage_body(text: str, target: str) -> str:
     """``--target <target>`` で組まれる段の本文を切り出す。"""
     starts = [
@@ -122,6 +127,26 @@ def test_uid_and_gid_are_build_arguments(dockerfile: str, target: str) -> None:
     body = stage_body(dockerfile, target)
     assert "ARG UID=1000" in body
     assert "ARG GID=1000" in body
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_user_is_created_without_deleting_groups(dockerfile: str, target: str) -> None:
+    """利用者を先に消し、**グループは消さずに使い回す。**
+
+    ubuntu のイメージには UID 1000 の `ubuntu` がいて、その主グループが GID 1000
+    なので、グループを先に消そうとすると
+    `groupdel: cannot remove the primary group of user 'ubuntu'` で止まる。
+    既定の UID/GID で gpu イメージが組めなかった原因がこれで、CI でしか現れなかった
+    （手元では常に別の UID で組んでいた）。
+    """
+    # 注釈は読まない。`groupdel` は「使わない理由」を説明する注釈に出てくるので、
+    # 本文だけを見ないと自分の説明文に引っかかる
+    body = without_comments(stage_body(dockerfile, target))
+    assert "groupdel" not in body, "グループを消すと他の利用者の主グループを壊す"
+    user_delete = body.index("userdel")
+    group_create = body.index("groupadd")
+    assert user_delete < group_create, "利用者を消すより先にグループを作ってはいけない"
+    assert "if ! getent group" in body, "同じ GID のグループは作らずに使い回す"
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -235,10 +260,21 @@ def test_ci_publishes_three_kinds_of_tags(workflow: dict[str, Any]) -> None:
     assert workflow["jobs"]["image"]["strategy"]["matrix"]["target"] == list(TARGETS)
 
 
-def test_ci_does_not_publish_from_pull_requests(workflow: dict[str, Any]) -> None:
-    """他人の分岐から GHCR に押せてしまわないようにする。"""
+def test_ci_publishes_only_from_main_and_release_tags(workflow: dict[str, Any]) -> None:
+    """**公開するのは main とリリースタグだけ。**
+
+    当初は `github.event_name != 'pull_request'` にしていたため、開発分岐
+    （`implementation`）への push がドラフトの版を `:cpu` と `:cpu-0.1.0` として
+    GHCR に公開し、README どおりに pull した利用者に未マージの版が届いていた。
+    """
     steps = workflow["jobs"]["image"]["steps"]
+    decide = next(step for step in steps if step.get("id") == "publish")
+    assert "refs/heads/main" in decide["run"]
+    assert "refs/tags/v" in decide["run"]
+
+    gate = "steps.publish.outputs.enabled"
     build = next(step for step in steps if "build-push-action" in str(step.get("uses", "")))
-    assert build["with"]["push"] == "${{ github.event_name != 'pull_request' }}"
+    assert gate in build["with"]["push"], "公開の条件が公開判定を見ていない"
+    assert gate in build["with"]["load"], "公開しないときは手元に読み込む"
     login = next(step for step in steps if "login-action" in str(step.get("uses", "")))
-    assert login["if"] == "github.event_name != 'pull_request'"
+    assert gate in login["if"], "公開しないなら GHCR に入らない"

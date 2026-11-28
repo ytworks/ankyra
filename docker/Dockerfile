@@ -106,9 +106,13 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # 非 root で動かす。マウントしたディレクトリの所有者に合わせられるよう UID/GID を引数にする。
 # 既に同じ UID/GID を持つ利用者がいる場合（ubuntu 系のベースイメージ）は先に消す。
 RUN set -eux; \
-    if getent group "${GID}" >/dev/null; then groupdel "$(getent group "${GID}" | cut -d: -f1)"; fi; \
+    # **利用者を先に消し、グループは消さずに使い回す。** 順序と方針の両方に理由がある。
+    # ubuntu のイメージには UID 1000 の `ubuntu` がいて、その主グループが GID 1000
+    # なので、グループを先に消そうとすると
+    # `groupdel: cannot remove the primary group of user 'ubuntu'` で止まる
+    # （既定の UID/GID で組めなかった原因がこれ）。
     if getent passwd "${UID}" >/dev/null; then userdel -r "$(getent passwd "${UID}" | cut -d: -f1)"; fi; \
-    groupadd -g "${GID}" ankyra; \
+    if ! getent group "${GID}" >/dev/null; then groupadd -g "${GID}" ankyra; fi; \
     useradd -u "${UID}" -g "${GID}" -m -s /bin/bash ankyra; \
     mkdir -p /work /home/ankyra/.cache; \
     # useradd に任せず明示的に渡す。既に別の UID のものが残っている場合がある
@@ -256,9 +260,13 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev
 
 RUN set -eux; \
-    if getent group "${GID}" >/dev/null; then groupdel "$(getent group "${GID}" | cut -d: -f1)"; fi; \
+    # **利用者を先に消し、グループは消さずに使い回す。** 順序と方針の両方に理由がある。
+    # ubuntu のイメージには UID 1000 の `ubuntu` がいて、その主グループが GID 1000
+    # なので、グループを先に消そうとすると
+    # `groupdel: cannot remove the primary group of user 'ubuntu'` で止まる
+    # （既定の UID/GID で組めなかった原因がこれ）。
     if getent passwd "${UID}" >/dev/null; then userdel -r "$(getent passwd "${UID}" | cut -d: -f1)"; fi; \
-    groupadd -g "${GID}" ankyra; \
+    if ! getent group "${GID}" >/dev/null; then groupadd -g "${GID}" ankyra; fi; \
     useradd -u "${UID}" -g "${GID}" -m -s /bin/bash ankyra; \
     mkdir -p /work /home/ankyra/.cache; \
     # useradd に任せず明示的に渡す。既に別の UID のものが残っている場合がある
