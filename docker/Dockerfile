@@ -182,7 +182,10 @@ ENV PYTHONUNBUFFERED=1 \
     UV_PYTHON=/usr/bin/python3.12 \
     UV_PYTHON_DOWNLOADS=never \
     MAMBA_ROOT_PREFIX=/opt/micromamba \
-    PATH="/opt/venv/bin:/opt/micromamba/envs/ud2/bin:/usr/local/bin:/usr/bin:/bin" \
+    # Uni-Dock2 の環境は**末尾**に足す。そこから欲しいのは `unidock2` だけで、
+    # 中には ambertools などの実行ファイルが大量にあり、前に置くと系の道具を隠す。
+    # ベースイメージの PATH は丸ごと残す（/usr/sbin を落とすと groupadd が無くなる）。
+    PATH="/opt/venv/bin:$PATH:/opt/micromamba/envs/ud2/bin" \
     HOME=/home/ankyra
 
 RUN set -eux; \

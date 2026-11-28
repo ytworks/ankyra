@@ -89,16 +89,15 @@ jobs:
         run: |
           uv run ankyra --version
           uv run ankyra schema > /dev/null
-          # エンジンが1つも入っていない走らせ手なので終了コードは4になる。
-          # 終了コードまで確かめないと「doctor が何も検査していない」状態を見逃す。
-          code=0
-          uv run ankyra doctor --json > doctor.json || code=$?
-          test "$code" = 4 || { echo "終了コードが 4 でなく $code"; exit 1; }
+          # Vina は入れたが GPU は無い走らせ手なので、Vina だけが使える状態。
+          # 終了コードは0になる（1つも使えないときだけ4）。
+          uv run ankyra doctor --json > doctor.json
           python3 -c "
           import json
           d = json.load(open('doctor.json'))
-          assert d['ok'] is True, d                      # 必須の検査は通る
-          assert d['capabilities'] == {'vina': False, 'unidock2': False}, d['capabilities']
+          assert d['ok'] is True, d                              # 必須の検査が通る
+          assert d['capabilities']['vina'] is True, d['capabilities']
+          assert d['capabilities']['unidock2'] is False, d['capabilities']  # GPU が無い
           "
 
   image:
@@ -114,7 +113,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # gpu のイメージは Uni-Dock2 の環境（3.3 GB）と CUDA のランタイムが入るので、
+      # gpu の段は Uni-Dock2 の配布元（`http://quetz.dp.tech:8088`、**平文 HTTP のみ**）に
+      # 届かないと組めない。GitHub の走らせ手から届かない場合はこの枝だけが失敗するので
+      # `fail-fast: false` にしてあり、cpu の publish は止まらない。
+      # そのときは実機で `docker build --target gpu` して押す（README 参照）。
+      #
+      # 場所の都合: Uni-Dock2 の環境は 3.3 GB、CUDA のランタイムも入るので、
       # 走らせ手の既定の空き（約14 GB）では足りない。使わないものを消して場所を作る。
       - name: 場所を作る（gpu のみ）
         if: matrix.target == 'gpu'

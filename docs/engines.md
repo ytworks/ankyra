@@ -708,3 +708,51 @@ receptor.pdbqt <-- static (i.e., rigid) receptor input file
 | バッチ数の引数があるか未確認 | **両層に無いことを確認。** ただしエンジンは内部で大きさ別にバッチ処理する |
 | `num_modes` 相当があるか未確認 | **`num_pose`（既定10）。YAML のみ** |
 | 結合自由エネルギー計算はスコープ外 | （変更なし。本ツールでも実装しない） |
+
+---
+
+## 5. 公式イメージで固定したもの（確認日 2026-11-28）
+
+`docker/Dockerfile` は版をすべて固定する。ここはその値の出典である。
+上流が同じタグの中身を差し替えたらビルドは失敗する。それは意図した動作で、
+黙って別の中身が入るより良い。
+
+### 5.1 ベースイメージの digest
+
+**覚えている値を書いてはいけない。** 最初に記憶から書いた
+`python:3.12-slim-bookworm` の digest は実際の値と違っていた（ビルドする前に
+registry に問い合わせて気づいた）。すべて `docker buildx imagetools inspect` で
+取り直した値である。
+
+| 参照 | digest（manifest list） |
+|---|---|
+| `debian:bookworm-slim` | `sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e` |
+| `python:3.12-slim-bookworm` | `sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64` |
+| `nvidia/cuda:13.2.1-runtime-ubuntu24.04` | `sha256:4c17c2e7474ca1d470428b25e87e95756f51e7da3b663859894a03bc5a7ebdae` |
+| `ghcr.io/astral-sh/uv:0.13.10` | `sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f` |
+
+```bash
+docker buildx imagetools inspect debian:bookworm-slim | awk '/^Digest:/{print $2; exit}'
+```
+
+**CUDA の版の選び方**: この機械のドライバは 595.99.02 / CUDA 13.2 なので、
+ランタイムのイメージも **13.2 系**に合わせた（13.3 系も公開されている）。
+なお Uni-Dock2 の CUDA ランタイム（`cuda-cudart` 等）は conda-forge から入るので、
+ベースイメージの CUDA はそれ自体が計算に使われるわけではない。
+
+### 5.2 micromamba
+
+版のタグを指定した URL から取る。`latest` を指定すると中身が変わって sha256 が合わなくなる。
+
+```
+https://micro.mamba.pm/api/micromamba/linux-64/2.10.0
+  sha256 : 9a97976244929bbae28fb1fae504e74a3e7e6d1932870e3a03321f01b7fbd07b
+  size   : 7317886
+```
+
+確認日時点では `latest` と `2.10.0` の中身は同一だった（同じ sha256）。
+
+### 5.3 `vina_split` は入れない
+
+本ツールは複数モデルの PDBQT を自分で解析するので `vina_split` を呼ばない。
+固定する対象を1つ増やす理由が無いため、イメージには入れない。

@@ -42,6 +42,17 @@ docker run --rm --gpus all -v "$PWD:/work" ghcr.io/ytworks/ankyra:gpu \
 docker run --rm ghcr.io/ytworks/ankyra:cpu doctor --json
 ```
 
+イメージは `main` への push で GHCR に上がる（`:cpu` / `:gpu` / `:cpu-0.1.0` /
+`:cpu-<コミットSHA>` と、cpu の別名として `:latest`）。手元で組むこともできる。
+
+```bash
+docker build -f docker/Dockerfile --target cpu -t ankyra:cpu .
+docker build -f docker/Dockerfile --target gpu -t ankyra:gpu .
+```
+
+gpu の段は Uni-Dock2 の配布元（**平文 HTTP のみ**）に届く必要がある。
+届かない環境では組めないので、その場合は届く機械で組む。
+
 ### 書き込み先の所有者を合わせる
 
 イメージの中の利用者は UID/GID 1000 である。`-v "$PWD:/work"` で書いた出力を

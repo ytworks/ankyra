@@ -141,7 +141,7 @@
 |---|---|---|
 | 1 | パッケージ名・コマンド名 `ankyra`。定義は `pyproject.toml` と `src/ankyra/__init__.py` の2箇所のみ | owner の決定。リポジトリ名に一致させ改名作業を無くす |
 | 2 | `requires-python = ">=3.10"` | unidock2 の配布が **py310 固定**という実測事実。CPU 側だけなら 3.12 でよいが、gpu イメージで同居させるため下限を 3.10 にする |
-| 3 | gpu イメージは micromamba の**単一 py3.10 env** に unidock2 と ankyra を同居。cpu イメージは py3.12 | 環境を1つにして PATH 問題を消す。ankyra は unidock2 を **import せず外部コマンドとして呼ぶ**ので、将来 env を分けても壊れない |
+| 3 | gpu イメージは micromamba の**単一 py3.10 env** に unidock2 と ankyra を同居。cpu イメージは py3.12 | 環境を1つにして PATH 問題を消す。ankyra は unidock2 を **import せず外部コマンドとして呼ぶ**ので、将来 env を分けても壊れない<br>**【段階8で訂正】env を分けた。** ankyra は `/opt/venv`（py3.12、`uv sync --frozen`）、unidock2 は micromamba の専用 env（py3.10）。同居させる理由は「PATH 問題を消す」だったが、実際に組んでみると同居の方が面倒だった: ankyra を py3.10 に落とすと `uv.lock` の解決がもう1系統必要になり、Uni-Dock2 の 199 パッケージ（rdkit / numpy / pandas を含む）と ankyra の依存が同じ env で衝突しうる。分ければ `unidock2` を PATH の**末尾**に足すだけで済み（ambertools 等の実行ファイルが系の道具を隠さない）、この判断が元から認めていた「import せず外部コマンドとして呼ぶ」が効く |
 | 4 | **CUDA 13 系**（unidock2 `cuda13_py310` + nvidia/cuda 13.x runtime ベース） | owner の決定。CUDA 12.0 向けビルドは sm_120 のコードを持たない可能性が高く、このホスト（Blackwell）で動かないおそれがある。指示書8章の「CUDA 12 系」からの逸脱はこの事実による |
 | 5 | Vina は**ビルド済みバイナリを subprocess で呼ぶ**。pip の python binding は使わない | 7.1 の「1化合物1プロセス、`--cpu 1`」設計と `doctor` の検査対象がバイナリであるため、2経路を持つ理由がない |
 | 6 | Uni-Dock2 は**常に YAML を全項目明示して書き出し `-cf` で渡す**（CLI フラグは使わない） | `num_pose`・テンプレート関連・`max_gpu_memory`・`compute_center` に CLI フラグが無い。「YAML に書かなかった項目は既定値」という仕様に対し、全項目明示が指示書5.2の要求 |
@@ -281,7 +281,7 @@ docker/{Dockerfile,compose.yaml}
 | リスク | 対処 |
 |---|---|
 | ~~unidock2 が Blackwell (sm_120) で動かない~~ → **【段階0で解消】** | 1STP＋ビオチン1件で確認し、`unidock2 0.6.3 cuda13_py310_2` が Blackwell で正常動作した（終了コード0、最良 -7.664 kcal/mol、682.7 ms、残留GPUプロセス無し）。`docs/engines.md` §2.9 |
-| **unidock2 の conda チャンネルが平文 HTTP のみ** | パッケージのファイル名と **sha256 を repodata から取って固定**し、取得後に検証する。Dockerfile にその値を書く。HTTPS が使えないという事実を `docs/engines.md` に明記 |
+| **unidock2 の conda チャンネルが平文 HTTP のみ** | パッケージのファイル名と **sha256 を repodata から取って固定**し、取得後に検証する。Dockerfile にその値を書く。HTTPS が使えないという事実を `docs/engines.md` に明記<br>**【段階8で確定】**固定したのは3パッケージ（`unidock2` / `ambertools_stable` / `msys_viparr_lpsolve55`）。199 パッケージを解決して数えたところ、平文で来るのはこの3つだけで残り196は conda-forge（HTTPS）だった。**検証した手元のファイルから導入する方法は使えない**（依存を解決せず26パッケージしか入らない）。**導入後の `ud2` の sha256 照合も使えない**（conda が埋め込み prefix を書き換えるので必ず不一致。実際にビルドが落ちた）。詳細は `docs/engines.md` §2.1.1・§2.1.2 |
 | GitHub の Vina アセットに digest が無い | 段階0で自前計算した SHA256 を Dockerfile に固定し、取得時に検証 |
 | `compute_center` 既定 True が指定した中心を上書きする | YAML に全項目明示（判断7）。段階4/6でボックス中心が守られることを実測で確認 |
 | Tuner が `numpy.random` のグローバル状態を引く可能性 | 乱数消費テストは偽のモデル・偽のドッキングで回す（これが正）。実モデル経路では loop 自身の消費が2箇所であることをプロキシで担保する |
