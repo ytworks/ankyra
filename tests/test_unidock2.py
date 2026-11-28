@@ -253,25 +253,61 @@ def test_score_tag_name() -> None:
 # --------------------------------------------------------------------------
 # GPU の指定
 # --------------------------------------------------------------------------
-@pytest.mark.skipif(not has_gpu, reason="GPU が無い")
-def test_resolve_gpus_interpretations() -> None:
-    assert resolve_gpus("all") == [gpu.index for gpu in discover_gpus()]
+def fake_three_gpus(monkeypatch: pytest.MonkeyPatch, *, allowed: str | None = None) -> None:
+    """偽の ``nvidia-smi`` で3枚に固定する。``allowed`` は親の割り当て。"""
+    import subprocess
+
+    import ankyra.parallel.gpu as gpu_module
+
+    lines = "\n".join(f"{index}, FakeGPU, 81920" for index in range(3))
+    monkeypatch.setattr(gpu_module.shutil, "which", lambda name: "/usr/bin/nvidia-smi")
+    monkeypatch.setattr(
+        gpu_module.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(args=[], returncode=0, stdout=lines, stderr=""),
+    )
+    if allowed is None:
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", allowed)
+
+
+def test_resolve_gpus_interpretations(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--gpus` の解釈。**実機の枚数に依存させない。**
+
+    以前は手元の GPU 番号が 0 から始まることを前提にしていたため、
+    `CUDA_VISIBLE_DEVICES` で別の番号を割り当てた環境では落ちていた。
+    偽の `nvidia-smi` で3枚に固定し、割り当ての制限も外して検査する。
+    """
+    fake_three_gpus(monkeypatch)
+    assert resolve_gpus("all") == [0, 1, 2]
     assert resolve_gpus(None) == resolve_gpus("all")
     # 「0枚」は常に無意味なので、裸の 0 は番号として読む
     assert resolve_gpus("0") == [0]
     assert resolve_gpus("1") == [0], "裸の 1 は枚数（先頭から1枚）"
     assert resolve_gpus("0,") == [0], "末尾のカンマで番号指定にできる"
-
-
-@pytest.mark.skipif(n_gpus < 2, reason="GPU が2枚ない")
-def test_resolve_gpus_two_cards() -> None:
-    assert resolve_gpus("2") == [0, 1]
+    assert resolve_gpus("2") == [0, 1], "裸の 2 は枚数（先頭から2枚）"
     assert resolve_gpus("0,1") == [0, 1]
 
 
-@pytest.mark.skipif(not has_gpu, reason="GPU が無い")
+def test_resolve_gpus_within_the_allowed_devices(monkeypatch: pytest.MonkeyPatch) -> None:
+    """**許可された GPU の中だけで解釈する。**
+
+    共有機で `CUDA_VISIBLE_DEVICES=1,2` のように割り当てられている場合、
+    `--gpus all` は許可された2枚、`--gpus 2` は許可された先頭2枚になる。
+    許可されていない番号を名指しされたら、黙って別の GPU を使わずに拒否する。
+    """
+    fake_three_gpus(monkeypatch, allowed="1,2")
+    assert resolve_gpus("all") == [1, 2]
+    assert resolve_gpus("2") == [1, 2], "枚数指定は許可された先頭から数える"
+    assert resolve_gpus("1,2") == [1, 2]
+    with pytest.raises(UsageError):
+        resolve_gpus("0,")  # 0番は許可されていない
+
+
 @pytest.mark.parametrize("bad", ["x", "-1", "1.5"])
-def test_resolve_gpus_rejects_garbage(bad: str) -> None:
+def test_resolve_gpus_rejects_garbage(bad: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_three_gpus(monkeypatch)
     with pytest.raises(UsageError):
         resolve_gpus(bad)
 

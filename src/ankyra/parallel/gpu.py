@@ -22,7 +22,7 @@ Uni-Dock2 には**バッチ数を指定する引数が無い**（docs/engines.md
 from __future__ import annotations
 
 import json
-import queue
+import os
 import shutil
 import subprocess
 import threading
@@ -73,8 +73,47 @@ class GpuInfo:
     memory_total_mib: int
 
 
+def visible_device_mask() -> list[int] | None:
+    """親プロセスに許可された GPU 番号。制限が無ければ ``None``。
+
+    **`nvidia-smi` は `CUDA_VISIBLE_DEVICES` を見ない。** 搭載されている GPU を
+    すべて報告するので、これを使うだけだと共有機で
+    `CUDA_VISIBLE_DEVICES=2` のように1枚だけ割り当てられていても
+    `--gpus all` が全枚数を選び、**他の利用者の GPU に計算を投げる**。
+    （実際にこの不具合を踏み、`CUDA_VISIBLE_DEVICES=6,7` で始めた測定が
+    物理 GPU 0番・1番に投げられていた。）
+
+    空文字列は「1枚も使わせない」という意味なので、空の一覧を返す。
+    数字でない要素（GPU の UUID 指定）が混ざっている場合は番号に落とせないので、
+    制限なしとして扱わず **UUID 指定は番号で絞らない**（`None` を返す）。
+    """
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if stripped == "":
+        return []
+    entries = [item.strip() for item in stripped.split(",") if item.strip()]
+    indices: list[int] = []
+    for entry in entries:
+        try:
+            indices.append(int(entry))
+        except ValueError:
+            log.warning(
+                "CUDA_VISIBLE_DEVICES に番号でない指定（%s）があるので、番号での絞り込みはしない",
+                entry,
+                extra={"cuda_visible_devices": raw},
+            )
+            return None
+    return indices
+
+
 def discover_gpus() -> list[GpuInfo]:
-    """使える GPU を調べる。``nvidia-smi`` の出力を使う。"""
+    """使える GPU を調べる。``nvidia-smi`` の出力を使う。
+
+    **親プロセスの `CUDA_VISIBLE_DEVICES` の範囲に絞る。** `nvidia-smi` 自体は
+    この環境変数を見ないので、絞らないと許可されていない GPU を使ってしまう。
+    """
     smi = shutil.which("nvidia-smi")
     if smi is None:
         return []
@@ -101,7 +140,20 @@ def discover_gpus() -> list[GpuInfo]:
             )
         except ValueError:
             continue
-    return gpus
+
+    mask = visible_device_mask()
+    if mask is None:
+        return gpus
+    allowed = {index for index in mask}
+    kept = [gpu for gpu in gpus if gpu.index in allowed]
+    if len(kept) != len(gpus):
+        log.info(
+            "CUDA_VISIBLE_DEVICES により GPU %s に絞る（搭載 %d 枚）",
+            [gpu.index for gpu in kept],
+            len(gpus),
+            extra={"allowed": [gpu.index for gpu in kept], "installed": len(gpus)},
+        )
+    return kept
 
 
 def resolve_gpus(spec: str | None = None) -> list[int]:
@@ -358,14 +410,26 @@ def run_batches(
     if batch_size is not None:
         active.current = max(1, batch_size)
 
-    # 仕事はバッチ単位で queue に入れ、GPU ごとのワーカが取っていく。
-    # 事前に等分しない（GPUの性能や化合物の大きさが揃わないため）。
-    work: queue.Queue[list[tuple[str, Path]]] = queue.Queue()
-    remaining = list(compounds)
-    while remaining:
-        take = active.suggest()
-        work.put(remaining[:take])
-        remaining = remaining[take:]
+    # 仕事は**取りに来た時点で**刻む。事前に等分しない（GPUの性能や化合物の
+    # 大きさが揃わないため）し、**事前に全部キューへ積まない**。
+    # 積んでしまうと、自動調整で投入件数が増えても同じ実行の後続バッチに反映されず、
+    # 最初の値のまま最後まで走る（初期2件で16件を流すと、学習後も8バッチすべて2件だった）。
+    pending = list(compounds)
+    pending_lock = threading.Lock()
+
+    def take_batch() -> list[tuple[str, Path]] | None:
+        """次に処理する分を取り出す。**その時点の** `suggest()` で刻む。"""
+        with pending_lock:
+            if not pending:
+                return None
+            take = max(1, active.suggest())
+            batch = pending[:take]
+            del pending[:take]
+            return batch
+
+    # ポーズは掃除の対象外の場所へ移す。ワーカの作業ディレクトリに置いたままだと、
+    # 呼び出し側がコピーする前にここで消える（16件で確認した時点で残り0件だった）。
+    poses_dir = workdir / "poses"
 
     results: list[DockOutcome] = []
     results_lock = threading.Lock()
@@ -373,16 +437,12 @@ def run_batches(
     def worker(gpu: int, slot: int) -> None:
         gpu_dir = workdir / f"gpu{gpu}_slot{slot}"
         while True:
-            try:
-                batch = work.get_nowait()
-            except queue.Empty:
+            batch = take_batch()
+            if batch is None:
                 return
-            try:
-                outcomes = _dock_with_retry(
-                    batch, dock=dock, workdir=gpu_dir, gpu=gpu, tuner=active
-                )
-            finally:
-                work.task_done()
+            outcomes = _dock_with_retry(batch, dock=dock, workdir=gpu_dir, gpu=gpu, tuner=active)
+            # **掃除より先に**移す
+            outcomes = _relocate_poses(outcomes, poses_dir)
             with results_lock:
                 results.extend(outcomes)
 
@@ -402,6 +462,35 @@ def run_batches(
                 shutil.rmtree(workdir / f"gpu{gpu}_slot{slot}", ignore_errors=True)
     active.save()
     return results
+
+
+def _relocate_poses(outcomes: list[DockOutcome], poses_dir: Path) -> list[DockOutcome]:
+    """ポーズファイルをワーカの作業ディレクトリから、掃除されない場所へ移す。
+
+    ワーカの作業ディレクトリは実行の最後にまとめて消すので、そこに置いたままだと
+    呼び出し側（`--is-dump` の保存処理）が触る前に消える。
+
+    移し先の名前は化合物 ID から作る。バッチが分かれても名前が衝突しない
+    （`source.name` のままにすると、別のバッチの同名ファイルが上書きし合う）。
+    """
+    from dataclasses import replace
+
+    from ankyra.prep.ligand import safe_filename
+
+    moved: list[DockOutcome] = []
+    for outcome in outcomes:
+        if outcome.pose_path is None:
+            moved.append(outcome)
+            continue
+        source = Path(outcome.pose_path)
+        if not source.is_file():
+            moved.append(replace(outcome, pose_path=None))
+            continue
+        poses_dir.mkdir(parents=True, exist_ok=True)
+        target = poses_dir / f"{safe_filename(outcome.compound_id)}{source.suffix}"
+        shutil.move(str(source), target)
+        moved.append(replace(outcome, pose_path=str(target)))
+    return moved
 
 
 def _dock_with_retry(
@@ -455,4 +544,5 @@ __all__ = [
     "resolve_gpus",
     "run_batches",
     "size_bucket",
+    "visible_device_mask",
 ]

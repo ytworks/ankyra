@@ -172,6 +172,14 @@ def run_al(
 ) -> CommandResult:
     """能動学習を回す。引数名は PLAN.md 3.2 の表のとおり。"""
     engine: EngineName = normalize_engine(sf_name)
+
+    # Vina とテンプレートドッキングの併用を拒否する。`dock` と同じ条件に同じエラー。
+    # ここで見ていなかったため、`al --template-sdf` を既定の Vina が黙って無視し、
+    # 拘束が効かないドッキング結果で学習が進んでいた
+    from ankyra.engines.commands import check_template_engine
+
+    check_template_engine(engine, template_sdf=template_sdf)
+
     if min_score_cutoff >= max_score_cutoff:
         raise UsageError(
             ErrorCode.INVALID_ARGUMENT,

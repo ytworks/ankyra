@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import shutil
 import tempfile
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -85,12 +86,7 @@ def run_dock(
     engine_name: EngineName = normalize_engine(engine)
     box = resolve_box(center=center, size=size, boxfile=boxfile)
 
-    if template_sdf is not None and engine_name == "vina":
-        raise UsageError(
-            ErrorCode.CONFLICTING_ARGUMENTS,
-            "Vina はテンプレートドッキングに対応していない",
-            "--template-sdf を使うなら --engine unidock2 を指定すること",
-        )
+    check_template_engine(engine_name, template_sdf=template_sdf)
 
     outdir = Path(resultpath)
     library = read_library(libpath, idcol=idcol)
@@ -225,6 +221,7 @@ def run_dock(
                 max_batch_size=max_batch_size,
                 template_sdf=template_sdf,
                 core_atom_mapping=core_atom_mapping,
+                compound_ids=[compound_id for compound_id, _ in ligand_files.compounds],
             )
             outcomes = engine_impl.dock(request)
             # dock() のあとに取る。GPU の番号やワーカ数は走ってから確定する
@@ -304,6 +301,23 @@ def _write_ligand_inputs(
     )
 
 
+def check_template_engine(
+    engine_name: EngineName, *, template_sdf: str | Path | None, argument: str = "--template-sdf"
+) -> None:
+    """テンプレートドッキングと Vina の併用を拒否する。
+
+    **`dock` と `al` の両方から呼ぶ。** `al` 側でこれを呼んでいなかったため、
+    `al --template-sdf` を既定の Vina が**黙って無視**し、拘束が効かない
+    通常のドッキング結果で学習が進んでいた（同じ条件には同じエラーを返す）。
+    """
+    if template_sdf is not None and engine_name == "vina":
+        raise UsageError(
+            ErrorCode.CONFLICTING_ARGUMENTS,
+            "Vina はテンプレートドッキングに対応していない",
+            f"{argument} を使うなら Uni-Dock2 を指定すること（--engine unidock2 / --sf-name unidock2）",
+        )
+
+
 def _build_engine(
     engine_name: EngineName,
     *,
@@ -316,20 +330,31 @@ def _build_engine(
     max_batch_size: int | None = None,
     template_sdf: str | Path | None = None,
     core_atom_mapping: str | Path | None = None,
+    compound_ids: Sequence[str] | None = None,
 ) -> Any:
-    """エンジンの実体を作る。"""
+    """エンジンの実体を作る。
+
+    ``compound_ids`` は原子対応を化合物 ID に結び付けるために使う
+    （位置で持つとバッチ分割で別の化合物に当たる）。
+    """
     if engine_name == "unidock2":
         from ankyra.engines.unidock2 import MultiGpuUniDock2Engine, UniDock2Settings
         from ankyra.parallel.gpu import DEFAULT_MAX_BATCH, resolve_gpus
-        from ankyra.prep.template import load_core_atom_mapping
+        from ankyra.prep.template import load_core_atom_mapping, resolve_core_atom_mapping
 
         settings = UniDock2Settings(
             exhaustiveness=exhaustiveness if exhaustiveness is not None else 512,
             num_pose=num_modes if num_modes is not None else 10,
             template_docking=template_sdf is not None,
             reference_sdf=str(template_sdf) if template_sdf is not None else None,
+            # **ID に結び付けてから渡す。** 位置で持つと、バッチを分けた時点で
+            # 別の化合物に別の対応が当たる
             core_atom_mapping=(
-                load_core_atom_mapping(core_atom_mapping) if core_atom_mapping is not None else None
+                resolve_core_atom_mapping(
+                    load_core_atom_mapping(core_atom_mapping), compound_ids or []
+                )
+                if core_atom_mapping is not None
+                else None
             ),
         )
         return MultiGpuUniDock2Engine(

@@ -18,6 +18,7 @@ Uni-Dock2 のテンプレートドッキングは、対象化合物を参照化�
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -266,7 +267,7 @@ def filter_by_common_core(
     return kept, dropped
 
 
-def load_core_atom_mapping(path: str | Path) -> list[dict[str, Any]]:
+def load_core_atom_mapping(path: str | Path) -> list[dict[str, Any]] | dict[str, Any]:
     """``--core-atom-mapping`` の JSON を読む。
 
     Uni-Dock2 の ``core_atom_mapping_dict_list`` にそのまま渡す。
@@ -288,11 +289,15 @@ def load_core_atom_mapping(path: str | Path) -> list[dict[str, Any]]:
             f"原子対応の JSON を解釈できない: {file_path}: {exc}",
             "JSON として正しい内容にすること",
         ) from exc
+    if isinstance(loaded, dict):
+        # {"化合物ID": {...}} の形。どの化合物のものか曖昧でないので、こちらを推奨する
+        return loaded
     if not isinstance(loaded, list):
         raise InputError(
             ErrorCode.INVALID_CONFIG_FILE,
-            f"原子対応の JSON は一覧でなければならない（{type(loaded).__name__} だった）",
-            "化合物ごとの対応を並べた一覧にすること。"
+            f"原子対応の JSON は一覧か辞書でなければならない（{type(loaded).__name__} だった）",
+            "化合物ごとの対応を並べた一覧か、"
+            '{"化合物ID": {...}} の形の辞書にすること。'
             "一覧が化合物数より短ければ、残りは自動計算される",
         )
     return [item for item in loaded if isinstance(item, dict)]
@@ -309,4 +314,50 @@ __all__ = [
     "filter_by_common_core",
     "load_core_atom_mapping",
     "load_reference",
+    "resolve_core_atom_mapping",
 ]
+
+
+def resolve_core_atom_mapping(
+    loaded: list[dict[str, Any]] | dict[str, Any], compound_ids: Sequence[str]
+) -> dict[str, Any]:
+    """``--core-atom-mapping`` の内容を **化合物 ID から対応への辞書**にする。
+
+    Uni-Dock2 の ``core_atom_mapping_dict_list`` は渡した配位子の**並び順**で
+    対応付けられる。一覧をそのまま持ち回すと、バッチを分けた時点で別の化合物に
+    別の対応が当たる（``--batch-size 1`` では2番目の化合物に1番目の対応が付く）。
+    前処理での除外や OOM による再分割でも位置が変わる。
+    そこで**読み込んだ時点で ID に結び付け**、位置に依存しない形にする。
+
+    2つの形を受け付ける。
+
+    - 一覧: 化合物リストの**行の順**に対応させる（これまでの形）。
+      行数より短ければ、残りは上流の自動計算に任せる。
+    - 辞書: ``{"化合物ID": {...}}``。**どの化合物のものか曖昧でない**ので、
+      件数が合わなくてもよい。
+
+    Raises:
+        InputError: 一覧が化合物の件数より長い、または辞書に知らない ID がある場合。
+    """
+    if isinstance(loaded, dict):
+        unknown = sorted(set(loaded) - set(compound_ids))
+        if unknown:
+            raise InputError(
+                ErrorCode.INVALID_CONFIG_FILE,
+                f"原子対応に化合物リストに無い ID がある: {', '.join(unknown[:10])}",
+                "ID を化合物リストに合わせること",
+            )
+        return dict(loaded)
+
+    if len(loaded) > len(compound_ids):
+        raise InputError(
+            ErrorCode.INVALID_CONFIG_FILE,
+            f"原子対応が {len(loaded)} 件あるが、化合物は {len(compound_ids)} 件しかない",
+            "化合物リストの行の順に対応させるので、件数を超えないようにすること。"
+            '曖昧さを避けるには {"化合物ID": {...}} の形で書くこと',
+        )
+    return {
+        compound_id: entry
+        for compound_id, entry in zip(compound_ids, loaded, strict=False)
+        if entry is not None
+    }

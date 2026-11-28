@@ -194,10 +194,27 @@ def test_load_core_atom_mapping(tmp_path: Path) -> None:
     assert load_core_atom_mapping(path) == [{"0": 1, "2": 3}, {"1": 4}]
 
 
-def test_core_atom_mapping_must_be_a_list(tmp_path: Path) -> None:
-    """辞書を渡すと Uni-Dock2 側で無言で無視されるので、ここで拒否する。"""
+def test_core_atom_mapping_accepts_a_list_or_an_id_keyed_dict(tmp_path: Path) -> None:
+    """一覧と ``{"化合物ID": {...}}`` の辞書を受け付ける。
+
+    当初は辞書を拒否していた（上流に辞書を渡すと無言で無視されるため）。
+    いまは**読み込んだ時点で化合物 ID に結び付ける**ので、ID で書いた辞書が
+    むしろ曖昧でない形である（一覧は行の順に対応させる）。
+    上流にそのまま渡すことはしないので、拒否する理由が無くなった。
+    """
+    as_list = tmp_path / "list.json"
+    as_list.write_text(json.dumps([{"core": "a"}]), encoding="utf-8")
+    assert load_core_atom_mapping(as_list) == [{"core": "a"}]
+
+    as_dict = tmp_path / "dict.json"
+    as_dict.write_text(json.dumps({"CMP-1": {"core": "a"}}), encoding="utf-8")
+    assert load_core_atom_mapping(as_dict) == {"CMP-1": {"core": "a"}}
+
+
+def test_core_atom_mapping_rejects_other_shapes(tmp_path: Path) -> None:
+    """一覧でも辞書でもない内容は拒否する。"""
     path = tmp_path / "mapping.json"
-    path.write_text(json.dumps({"0": 1}), encoding="utf-8")
+    path.write_text(json.dumps("これは文字列"), encoding="utf-8")
     with pytest.raises(InputError) as caught:
         load_core_atom_mapping(path)
     assert caught.value.code == ErrorCode.INVALID_CONFIG_FILE

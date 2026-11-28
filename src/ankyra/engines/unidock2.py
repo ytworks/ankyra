@@ -22,6 +22,7 @@ import os
 import shutil
 import subprocess
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -106,7 +107,12 @@ class UniDock2Settings:
     #: テンプレートドッキング（段階6）。
     template_docking: bool = False
     reference_sdf: str | None = None
-    core_atom_mapping: list[dict[str, Any]] | None = None
+    #: **化合物 ID から原子対応への辞書。** 位置で持ってはいけない。
+    #: Uni-Dock2 は `core_atom_mapping_dict_list` をその呼び出しの配位子の
+    #: **並び順**で対応付けるので、一覧をそのまま全バッチに渡すと、バッチを分けた
+    #: 時点で別の化合物の対応が適用される（`--batch-size 1` では2番目の化合物に
+    #: 1番目の対応が当たる）。前処理での除外や OOM による再分割でも位置が変わる。
+    core_atom_mapping: dict[str, Any] | None = None
     timeout_s: float = DEFAULT_BATCH_TIMEOUT_S
 
 
@@ -161,6 +167,7 @@ def build_config(
     settings: UniDock2Settings,
     gpu_device_id: int = 0,
     seed: int | None = None,
+    compound_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """YAML に書き出す設定を**全項目明示で**組み立てる。
 
@@ -209,7 +216,8 @@ def build_config(
                 if settings.reference_sdf is not None
                 else None
             ),
-            "core_atom_mapping_dict_list": settings.core_atom_mapping,
+            # **実際に渡す化合物の順**で組み立てる（上流は並び順で対応付ける）
+            "core_atom_mapping_dict_list": _mapping_for(settings.core_atom_mapping, compound_ids),
             # 中間ディレクトリは成功しても消えないので、場所を指定して自分で掃除する
             "temp_dir_name": str(Path(temp_dir).resolve()),
             "output_docking_pose_sdf_file_name": str(Path(output_sdf).resolve()),
@@ -217,6 +225,29 @@ def build_config(
     )
     validate_config(config)
     return config
+
+
+def _mapping_for(
+    mapping: dict[str, Any] | None, compound_ids: Sequence[str] | None
+) -> list[Any] | None:
+    """この呼び出しに渡す化合物の順で、原子対応の一覧を作る。
+
+    Uni-Dock2 の `core_atom_mapping_dict_list` は**並び順**で配位子に対応付けられる
+    （README は「配位子数より短ければ残りは自動計算」と書いている）。
+    したがって一覧をそのまま全バッチに渡してはいけない。
+
+    対応が指定されていない化合物は、その位置を `None` にして上流の自動計算に任せる。
+    末尾が全部 `None` なら切り落とす（短い一覧は「残りは自動計算」と同じ意味）。
+    """
+    if mapping is None:
+        return None
+    if compound_ids is None:
+        # 渡す化合物が分からない場合は対応を適用しない。位置がずれるより安全
+        return None
+    ordered: list[Any] = [mapping.get(compound_id) for compound_id in compound_ids]
+    while ordered and ordered[-1] is None:
+        ordered.pop()
+    return ordered or None
 
 
 def write_config(path: Path, config: dict[str, Any]) -> None:
@@ -335,6 +366,8 @@ def dock_batch(
         settings=settings,
         gpu_device_id=gpu_device_id,
         seed=seed,
+        # **このバッチに実際に渡す化合物の順**を伝える。原子対応の位置がずれないように
+        compound_ids=[compound_id for compound_id, _ in compounds],
     )
     write_config(config_path, config)
 

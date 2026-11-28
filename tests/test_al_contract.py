@@ -157,8 +157,11 @@ def test_same_id_for_different_compounds_is_refused(
     main_lib = write_library(tmp_path / "main.csv", [("x", "CCO")])
     initial = write_library(tmp_path / "initial.csv", [("x", "CCN")])
     code, stdout = run(
-        al_argv(main_lib, tmp_path / "out", sample_num="1", max_iter="1")
-        + ["--initial-libpath", str(initial)]
+        [
+            *al_argv(main_lib, tmp_path / "out", sample_num="1", max_iter="1"),
+            "--initial-libpath",
+            str(initial),
+        ]
     )
     assert code == ExitCode.USAGE, stdout
 
@@ -171,8 +174,12 @@ def test_same_id_for_the_same_compound_is_allowed(
     main_lib = write_library(tmp_path / "main.csv", [("x", "CCO"), ("y", "CCC")])
     initial = write_library(tmp_path / "initial.csv", [("x", "CCO")])
     code, stdout = run(
-        al_argv(main_lib, tmp_path / "out", sample_num="1", max_iter="1")
-        + ["--initial-libpath", str(initial), "--dry-run"]
+        [
+            *al_argv(main_lib, tmp_path / "out", sample_num="1", max_iter="1"),
+            "--initial-libpath",
+            str(initial),
+            "--dry-run",
+        ]
     )
     assert code == ExitCode.OK, stdout
 
