@@ -242,9 +242,8 @@ unidock2 --version                                 # unidock2 0.6.3
 | `al_state.json`, `docking_progress.jsonl` | `--resume` が使う状態 |
 | `run_manifest.json` | 上と同じ |
 
-2つの名前は、以前の実装が書いていたとおりに残している。`chart_{i}.csv` の `coeficient` 列と、
-`model_result_{i}.txt` の `RMSE` の行（中身は平均二乗誤差）である。正しい平方根の値は、
-`RMSE_corrected` という別の行として足している。
+`model_result_{i}.txt` の `RMSE` の行の中身は平均二乗誤差で、平方根を取った値は
+`RMSE_corrected` の行にある。`chart_{i}.csv` のヘッダでは、相関係数の列名は `coeficient` と綴る。
 
 ## AI エージェントから使う
 
@@ -331,8 +330,6 @@ ankyra は、呼び出す側のプログラムに対して次のことを約束�
   終了コード2で拒否する。
 - モデルの学習は、利用者が設定していなければ `OMP_NUM_THREADS=8` で動く。上限を置かないと LightGBM が
   全コアを使い、約750倍遅くなることを実測している（[docs/model.md](docs/model.md) §3.6）。
-- 引数名（`--sample-num`、`--n-repeat`、`--sf-name` など）は、以前の社内実装の `activeLearning()` の
-  ものをそのまま使っている。既存のスクリプトはそのまま動く。
 
 選択式、手順の順序、乱数の使い方は変えてはいけない不変条件である。照合用の実装との一致、
 ゴールデンファイル、乱数の呼び出し列の記録をテストで検査している。[PLAN.md](PLAN.md) §4 を参照。
@@ -394,7 +391,7 @@ uv run mypy                # strict。設定は pyproject.toml にある
 | `gpu` | Uni-Dock2 と GPU 1枚 |
 | `multigpu` | Uni-Dock2 と GPU 2枚以上 |
 | `slow` | 実物の Vina と実物のモデル学習（3件、約23秒） |
-| `legacy_compare` | 以前の実装が出力した CSV（既定で skip） |
+| `legacy_compare` | リポジトリに入っていない照合用の CSV（既定で skip） |
 
 CI では `uv run pytest -m "not gpu and not multigpu and not legacy_compare"` を走らせる。
 `slow` のテストは、`vina` と Meeko の `mk_prepare_receptor.py` / `mk_prepare_ligand.py` が `PATH` に無いと
@@ -411,23 +408,6 @@ nvidia-smi                 # GPU を掴んだままのプロセスが残って�
 `tests/golden/` のゴールデンファイルは、能動学習のループの出力を固定している。更新は環境変数を
 与えたときにしかできず、更新した回のテストは必ず失敗する。出力が変わった理由を書かずに
 更新しないこと（[tests/golden/README.md](tests/golden/README.md)）。
-
-## サードパーティのソフトウェア
-
-ankyra は次の道具とライブラリを呼び出し、コンテナイメージにもそれらが入っている。
-それぞれのライセンスに従う。
-
-| ソフトウェア | ライセンス |
-|---|---|
-| [AutoDock Vina](https://github.com/forlilab/AutoDock-Vina) | Apache-2.0 |
-| [Uni-Dock2](https://github.com/dptech-corp/Uni-Dock2)（`gpu` イメージのみ。conda の依存一式を含む） | Apache-2.0 |
-| [Meeko](https://github.com/forlilab/Meeko) | LGPL-2.1 |
-| [RDKit](https://github.com/rdkit/rdkit) | BSD-3-Clause |
-| [LightGBM](https://github.com/lightgbm-org/LightGBM) | MIT |
-| [Optuna](https://github.com/optuna/optuna) | MIT |
-
-ankyra で得た結果を発表する場合は、使ったドッキングエンジンを引用してほしい。
-引用の情報はそれぞれのリポジトリにある。
 
 ## ライセンス
 

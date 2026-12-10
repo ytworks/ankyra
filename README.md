@@ -246,9 +246,9 @@ The full reference, including every `al` option, is in [docs/cli.md](docs/cli.md
 | `al_state.json`, `docking_progress.jsonl` | State used by `--resume` |
 | `run_manifest.json` | As above |
 
-Two names are kept exactly as an earlier implementation wrote them: the `coeficient` column in
-`chart_{i}.csv`, and the `RMSE` line in `model_result_{i}.txt`, which holds the mean squared error.
-The real root mean squared error is added as a separate `RMSE_corrected` line.
+The `RMSE` line in `model_result_{i}.txt` holds the mean squared error. The root mean squared
+error is in the `RMSE_corrected` line. The header of `chart_{i}.csv` spells the correlation
+column `coeficient`.
 
 ## Using ankyra from an AI agent
 
@@ -341,8 +341,6 @@ A few behaviours worth knowing:
   list of the changed settings.
 - Model training uses `OMP_NUM_THREADS=8` unless you set it yourself. Without a limit LightGBM uses
   every core and was measured to be about 750 times slower ([docs/model.md](docs/model.md) §3.6).
-- The argument names (`--sample-num`, `--n-repeat`, `--sf-name`, …) follow the `activeLearning()`
-  function of an earlier in-house implementation, so existing scripts keep working.
 
 The selection rule, the order of the steps and the use of random numbers are fixed invariants.
 Tests check them against a reference implementation, golden output files and a recorded sequence
@@ -409,7 +407,7 @@ Tests that need hardware or external data are marked:
 | `gpu` | One GPU with Uni-Dock2 |
 | `multigpu` | Two or more GPUs with Uni-Dock2 |
 | `slow` | Real Vina and real model training (3 tests, about 23 seconds) |
-| `legacy_compare` | Output CSVs from the earlier implementation (skipped by default) |
+| `legacy_compare` | Reference CSVs that are not in the repository (skipped by default) |
 
 CI runs `uv run pytest -m "not gpu and not multigpu and not legacy_compare"`.
 The `slow` tests are **skipped silently** when `vina` or Meeko's `mk_prepare_receptor.py` and
@@ -426,23 +424,6 @@ nvidia-smi                 # check that no process is left holding a GPU
 The golden files in `tests/golden/` pin the output of the active-learning loop. They can only be
 updated through an environment variable, and an update always makes the test run fail. Do not
 update them without explaining why the output changed ([tests/golden/README.md](tests/golden/README.md)).
-
-## Third-party software
-
-ankyra calls these tools and libraries, and the container images include them. Each is under its
-own license:
-
-| Software | License |
-|---|---|
-| [AutoDock Vina](https://github.com/forlilab/AutoDock-Vina) | Apache-2.0 |
-| [Uni-Dock2](https://github.com/dptech-corp/Uni-Dock2) (`gpu` image only, with its conda dependencies) | Apache-2.0 |
-| [Meeko](https://github.com/forlilab/Meeko) | LGPL-2.1 |
-| [RDKit](https://github.com/rdkit/rdkit) | BSD-3-Clause |
-| [LightGBM](https://github.com/lightgbm-org/LightGBM) | MIT |
-| [Optuna](https://github.com/optuna/optuna) | MIT |
-
-If you publish results obtained with ankyra, please cite the docking engines you used. Their
-repositories give the citation details.
 
 ## License
 
