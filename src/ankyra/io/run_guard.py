@@ -13,6 +13,7 @@ from pathlib import Path
 from ankyra.errors import EnvironmentNotReady, ErrorCode, UsageError
 from ankyra.io.results import check_progress_paths, reset_progress
 from ankyra.logging_setup import get_logger
+from ankyra.prep.cache import file_sha256
 
 log = get_logger("io.run_guard")
 
@@ -38,6 +39,7 @@ class ProgressSession:
     force: bool
     _created: os.stat_result | None = field(init=False, default=None)
     _initial: os.stat_result | None = field(init=False, default=None)
+    _initial_digest: str | None = field(init=False, default=None)
 
     def reset(self) -> None:
         """受容体の前処理中に作られた履歴も明示指定なしには置換しない。"""
@@ -48,7 +50,14 @@ class ProgressSession:
     def track_initial_state(self, cycle: int) -> None:
         """選択開始前の状態を保存した直後に呼ぶ。"""
         if self._created is not None and self.checkpoint is not None and cycle == 0:
-            self._initial = self.checkpoint.lstat()
+            try:
+                initial = self.checkpoint.lstat()
+                if stat.S_ISREG(initial.st_mode):
+                    # 同一時刻に同じバイト数で上書きされた場合も検出する。
+                    self._initial_digest = file_sha256(self.checkpoint)
+                    self._initial = initial
+            except OSError as error:
+                log.warning("初期状態を確認できないため自動削除を無効にする: %s", error)
 
     def _discard_unused(self) -> None:
         if self._created is None or self._created.st_size != 0:
@@ -57,7 +66,11 @@ class ProgressSession:
             if not _unchanged(self.progress, self._created):
                 return
             if self.checkpoint is not None:
-                if self._initial is None or not _unchanged(self.checkpoint, self._initial):
+                if (
+                    self._initial is None
+                    or not _unchanged(self.checkpoint, self._initial)
+                    or file_sha256(self.checkpoint) != self._initial_digest
+                ):
                     return
                 self.checkpoint.unlink()
             self.progress.unlink()

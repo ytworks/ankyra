@@ -142,7 +142,9 @@ def test_output_lock_prevents_competing_replacement_and_tail_repair(
 
 
 @pytest.mark.parametrize("change", ["replace_progress", "replace_state", "advance_state"])
-def test_initial_cleanup_preserves_changed_files(tmp_path: Path, change: str) -> None:
+def test_initial_cleanup_preserves_changed_files(
+    tmp_path: Path, change: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     progress = tmp_path / "docking_progress.jsonl"
     checkpoint = tmp_path / "al_state.json"
     with (
@@ -153,6 +155,8 @@ def test_initial_cleanup_preserves_changed_files(tmp_path: Path, change: str) ->
         checkpoint.write_text('{"cycle":0}')
         session.track_initial_state(0)
         if change == "advance_state":
+            # Linux の時刻精度内で同じサイズの更新が起きた場合を再現する。
+            monkeypatch.setattr("ankyra.io.run_guard._unchanged", lambda path, created: True)
             checkpoint.write_text('{"cycle":1}')
         else:
             target = progress if change == "replace_progress" else checkpoint
