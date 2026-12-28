@@ -201,6 +201,7 @@ def arguments_schema(parser: argparse.ArgumentParser, *, title: str) -> dict[str
 
     type_names: dict[Any, str] = {int: "integer", float: "number", str: "string"}
     properties: dict[str, Any] = {}
+    required = parser.get_default("required_values") or ()
     for action in parser._actions:  # argparse は公開 API を持たない
         dest = action.dest
         if dest in NON_CONFIGURABLE or dest == "help":
@@ -220,6 +221,13 @@ def arguments_schema(parser: argparse.ArgumentParser, *, title: str) -> dict[str
             if isinstance(action.nargs, int):
                 entry["minItems"] = action.nargs
                 entry["maxItems"] = action.nargs
+        if "type" in entry and dest not in required:
+            entry["type"] = [entry["type"], "null"]
+            if dest in ("gpus", "batch_size"):
+                entry["type"].append("integer")
+                entry["minimum"] = 0 if dest == "gpus" else 1
+        if "enum" in entry and dest not in required:
+            entry["enum"].append(None)
         properties[dest] = entry
 
     return {

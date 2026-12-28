@@ -1,0 +1,60 @@
+"""コマンドの境界で設定、進捗、結果が同じ実行を指すことを確かめる。"""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ankyra import cli, doctor
+from ankyra.logging_setup import get_logger
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def run(*args: str) -> tuple[int, dict[str, Any]]:
+    output = io.StringIO()
+    code = cli.main([*args, "--json"], stdout=output)
+    return code, json.loads(output.getvalue() or "{}")
+
+
+def test_config_log_and_types(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    config = tmp_path / "cfg.json"
+    settings = {
+        "json_output": True,
+        "log_format": "json",
+        "seed": None,
+        "libpath": str(FIXTURES / "compounds.csv"),
+        "template_sdf": None,
+        "boxfile": str(FIXTURES / "box.csv"),
+        "pdb": str(FIXTURES / "receptor.pdb"),
+    }
+    config.write_text(json.dumps(settings))
+    output = io.StringIO()
+    assert cli.main(["dock", "--dry-run", "--config", str(config)], stdout=output) == 0
+    assert json.loads(output.getvalue())["settings"]["seed"] is None
+    get_logger().warning("format check")
+    assert json.loads(capsys.readouterr().err.strip().splitlines()[-1])["message"] == "format check"
+    for command in ("dock", "al"):
+        for key, value in (("idcol", True), ("pdb", 123)):
+            config.write_text(json.dumps({**settings, key: value}))
+            assert run(command, "--dry-run", "--config", str(config))[0] == 2
+
+
+def test_doctor_mask_and_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gpu = doctor.GpuInfo(index=1, name="Test", memory_total_mib=100, memory_used_mib=10)
+    monkeypatch.setattr(doctor, "_collect_gpus_via_nvml", lambda: ([gpu], None, None))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    assert doctor.collect_gpus()[0] == []
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    args = cli.build_parser().parse_args(["dock", "--engine", "unidock2"])
+    args.used_gpu_ids = [1]
+    cli.write_run_manifest(
+        args, directory=str(tmp_path), started_at="2000-01-01T00:00:00+00:00", exit_code=0, argv=[]
+    )
+    data = json.loads((tmp_path / "run_manifest.json").read_text())
+    assert data["started_at"] == "2000-01-01T00:00:00+00:00"
+    assert data["gpus"][0]["index"] == 1

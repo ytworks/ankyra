@@ -625,13 +625,17 @@ def _write_result(result: Any, args: argparse.Namespace, stdout: IO[str]) -> Non
     （引数の値を見ると、既定値を使った場合に違う場所へ書いてしまう）。
     """
     args.resolved_output_dir = getattr(result, "output_dir", None)
+    args.resolved_settings = getattr(result, "resolved_settings", None) or {}
+    engine_settings = result.payload.get("engine_settings") or {}
+    args.used_gpu_ids = engine_settings.get("gpus", [])
     if getattr(args, "json_output", False):
         stdout.write(dumps_json(result.payload) + "\n")
         return
     payload = result.payload
     if payload.get("dry_run"):
         stdout.write(f"対象 {payload['n_targets']} 件\n")
-        stdout.write(f"見積り {payload['estimated_seconds']} 秒\n")
+        seconds = payload["estimated_seconds"]
+        stdout.write(f"見積り {seconds} 秒\n" if seconds is not None else "見積り 不明\n")
         for command in payload["planned_commands"]:
             stdout.write("  実行予定: " + " ".join(command) + "\n")
         return
@@ -682,7 +686,9 @@ NON_CONFIGURABLE: Final = frozenset(
         "manifest_dir_attr",
         "resolved_output_dir",
         "config",
-        "json_output",
+        "resolved_settings",
+        "used_gpu_ids",
+        "prep_kind",
         "command",
     }
 )
@@ -762,6 +768,12 @@ def _coerce(value: Any, action: argparse.Action, key: str, path: str) -> Any:
             f"{key} は {action.help or 'この引数の説明を参照'}",
         )
 
+    if value is None:
+        # null は省略扱い。必須項目は合成後に require_values で検査する。
+        return action.default
+    if key in ("gpus", "batch_size") and type(value) is int:
+        # YAML の枚数・バッチ件数も CLI と同じ構文で解釈する。
+        return str(value)
     if isinstance(action, argparse._StoreTrueAction | argparse._StoreFalseAction):
         if not isinstance(value, bool):
             raise fail(f"真偽値が必要だが {value!r} だった")
@@ -770,13 +782,15 @@ def _coerce(value: Any, action: argparse.Action, key: str, path: str) -> Any:
     converter = action.type if callable(action.type) else None
 
     def one(item: Any) -> Any:
-        if converter is None:
+        if converter is None or converter is str:
+            if not isinstance(item, str):
+                raise fail(f"文字列が必要だが {item!r} だった")
             return item
         if isinstance(item, bool):
             raise fail(f"{item!r} は数や文字列として読めない")
         try:
             converted_item = converter(item)
-        except (TypeError, ValueError) as error:
+        except (TypeError, ValueError, OverflowError) as error:
             raise fail(f"{item!r} を変換できない（{error}）") from error
         # **値が変わる変換は黙って受けない。** `exhaustiveness: 1.9` が
         # 警告も無く 1 になっていた（指定した値で計算されていない）
@@ -914,7 +928,17 @@ def write_run_manifest(
         for name in MANIFEST_INPUT_ATTRS
         if isinstance(getattr(args, name, None), str)
     ]
+    settings.update(getattr(args, "resolved_settings", {}))
+    gpu_ids = getattr(args, "used_gpu_ids", [])
+    gpus: list[dict[str, Any]] = []
+    if gpu_ids:
+        from ankyra.doctor import collect_gpus
+
+        detected = {gpu.index: gpu.model_dump() for gpu in collect_gpus()[0]}
+        gpus = [detected.get(index, {"index": index}) for index in gpu_ids]
     manifest = start_manifest(
+        started_at=started_at,
+        gpus=gpus,
         command=[PROGRAM_NAME, *(list(argv) if argv is not None else sys.argv[1:])],
         settings=settings,
         seed=getattr(args, "seed", None),
@@ -995,7 +1019,14 @@ def main(argv: Sequence[str] | None = None, *, stdout: IO[str] | None = None) ->
         # 設定ファイルを**入力の検証より前に**合成する（docs/cli.md §2）。
         # 既定値 → ファイル → 明示したコマンドライン引数、の順。
         apply_config_file(args, argv=argv)
+        configure_logging(
+            log_format=getattr(args, "log_format", None) or "text",
+            quiet=bool(getattr(args, "json_output", False)),
+        )
         require_values(args)
+        from ankyra.config import validate_seed
+
+        validate_seed(getattr(args, "seed", None))
         code = int(handler(args, out))
         write_run_manifest(
             args,
@@ -1007,7 +1038,6 @@ def main(argv: Sequence[str] | None = None, *, stdout: IO[str] | None = None) ->
         return code
     except AnkyraError as error:
         emit_error(error)
-        # 失敗した実行も記録する（どの入力でどう失敗したかを追えるようにする）
         # 失敗した実行も記録する。出力先が決まる前に落ちた場合は書けない
         write_run_manifest(
             args,

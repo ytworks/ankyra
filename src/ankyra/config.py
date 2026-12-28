@@ -67,6 +67,8 @@ class CommonOptions(ConfigModel):
     )
     seed: int | None = Field(
         default=None,
+        ge=0,
+        le=2147483647,
         description=(
             "乱数シード。指定すると numpy.random.seed() を呼ぶ。"
             "能動学習は実モデルを使う場合、これを指定しても全体は再現しない（docs/cli.md 参照）"
@@ -103,6 +105,16 @@ class BoxOptions(ConfigModel):
     boxfile: str | None = Field(
         default=None, description="ボックスファイル（CSV、列は X,Y,Z,DX,DY,DZ）"
     )
+
+
+def validate_seed(seed: int | None) -> None:
+    # RDKit は符号付き32ビット。-1 は空欄の場合だけ使う未シード値。
+    if seed is not None and not 0 <= seed <= 2147483647:
+        raise UsageError(
+            ErrorCode.INVALID_ARGUMENT,
+            f"--seed の範囲が不正: {seed}",
+            "0 以上 2147483647 以下の整数を指定すること",
+        )
 
 
 def normalize_engine(name: str) -> EngineName:

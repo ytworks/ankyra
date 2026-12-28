@@ -106,6 +106,7 @@ def host_info() -> dict[str, Any]:
 def start_manifest(
     *,
     command: list[str],
+    started_at: str | None = None,
     settings: dict[str, Any],
     seed: int | None = None,
     inputs: list[str | Path] | None = None,
@@ -115,7 +116,7 @@ def start_manifest(
     """実行開始時のマニフェストを組み立てる。"""
     return RunManifest(
         command=command,
-        started_at=utc_now(),
+        started_at=started_at or utc_now(),
         seed=seed,
         settings=settings,
         engines=engines or {},
