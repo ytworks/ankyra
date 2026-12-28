@@ -140,22 +140,8 @@ CMD ["--help"]
 # 完全性の検証について: 配布チャンネルが平文 HTTP で、repodata 自体に真正性の
 # 保証が無い（docs/engines.md §2.1）。199 パッケージのうち平文で来るのは
 # `unidock2` / `ambertools_stable` / `msys_viparr_lpsolve55` の3つだけで、
-# 残りは conda-forge（HTTPS）から来る。そこでこの3つは**導入の直前に自分で取得して
-# sha256 を照合する**。
-#
-# 試して駄目だった方法を2つ記録しておく（どちらも docs/engines.md §2.1 に詳しい）。
-#
-# - **検証した手元のファイルから導入する**: できない。`micromamba create ./pkg.conda`
-#   は依存を解決せず、26 パッケージだけ入れて終わる（正しくは 199）。壊れた
-#   unidock2 が黙って入るので、この方法は使えない。
-# - **導入後に `ud2` バイナリの sha256 を照合する**: できない。`info/paths.json` が
-#   この 37 MB のバイナリに `prefix_placeholder` を宣言しており、conda が導入時に
-#   埋め込まれた prefix を書き換えるので、中身は書庫と必ず違う値になる。
-#   ただし**大きさは変わらない**（placeholder が長い文字列で埋められているため）。
-#   そこで大きさと版だけを照合する。
-#
-# 残る隙は「取得と導入の間に別の中身を返される」場合だけで、これは同じビルドの
-# 数十秒の間に起きる必要がある。平文 HTTP のチャンネルを使う以上これ以上は詰められない。
+# 残りは conda-forge（HTTPS）から来る。検証済み書庫からローカルチャンネルを作り、
+# 依存の解決にも導入にも同じ書庫を使う（docs/engines.md §2.1）。
 #
 # **ベースは素の Ubuntu である（`nvidia/cuda` ランタイムではない）。** 実測で決めた。
 # `ud2` バイナリは CUDA のライブラリを1つも動的リンクしておらず（`ldd` で確認）、
@@ -217,18 +203,17 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55
 
 RUN set -eux; \
     curl -fsSL --retry 4 --retry-delay 3 -o /tmp/micromamba.tar.bz2 \
-        "https://micro.mamba.pm/api/micromamba/linux-64/${MICROMAMBA_VERSION}"; \
+        "https://conda.anaconda.org/conda-forge/linux-64/micromamba-${MICROMAMBA_VERSION}-0.tar.bz2"; \
     echo "${MICROMAMBA_SHA256}  /tmp/micromamba.tar.bz2" | sha256sum -c -; \
     tar -xjf /tmp/micromamba.tar.bz2 -C /usr/local bin/micromamba; \
     rm -f /tmp/micromamba.tar.bz2; \
     micromamba --version
 
-# 平文で来る3パッケージを照合してから Uni-Dock2 を導入する。
-# 取得と導入を1つの RUN にまとめているのは、層のキャッシュで照合だけが飛ばされて
-# 導入が走る、という組み合わせを起こさないため。
-RUN set -eux; \
+# 書庫を直接 micromamba create に渡すと依存が入らないため、file:// で公開する。
+RUN --mount=type=bind,source=docker/build_channel.py,target=/tmp/build_channel.py \
+    set -eux; \
     base="${UNIDOCK2_CHANNEL}/linux-64"; \
-    mkdir -p /tmp/ud2-verify; cd /tmp/ud2-verify; \
+    mkdir -p /tmp/ud2-channel/linux-64; cd /tmp/ud2-channel/linux-64; \
     curl -fsSL --retry 4 --retry-delay 3 \
         -O "${base}/unidock2-${UNIDOCK2_VERSION}-${UNIDOCK2_BUILD}.conda" \
         -O "${base}/ambertools_stable-22.5-py310hf0f9f84_0.tar.bz2" \
@@ -237,11 +222,23 @@ RUN set -eux; \
       echo "${UNIDOCK2_SHA256}  unidock2-${UNIDOCK2_VERSION}-${UNIDOCK2_BUILD}.conda"; \
       echo "${AMBERTOOLS_SHA256}  ambertools_stable-22.5-py310hf0f9f84_0.tar.bz2"; \
       echo "${MSYS_SHA256}  msys_viparr_lpsolve55-1.7.359-py310h1eb418a_4.tar.bz2"; \
-    } | sha256sum -c -; \
-    cd /; rm -rf /tmp/ud2-verify; \
+    } > SHA256SUMS; \
+    sha256sum -c SHA256SUMS; \
+    cd /tmp/ud2-channel; \
+    python3.12 /tmp/build_channel.py; \
     micromamba create -y -r "${MAMBA_ROOT_PREFIX}" -n ud2 \
-        -c "${UNIDOCK2_CHANNEL}" -c conda-forge \
-        "unidock2=${UNIDOCK2_VERSION}=${UNIDOCK2_BUILD}" "python=3.10"; \
+        --override-channels --strict-channel-priority \
+        -c file:///tmp/ud2-channel -c https://conda.anaconda.org/conda-forge \
+        "unidock2=${UNIDOCK2_VERSION}=${UNIDOCK2_BUILD}" "python=3.10" \
+        "ambertools_stable=22.5=py310hf0f9f84_0" "msys_viparr_lpsolve55=1.7.359=py310h1eb418a_4"; \
+    # 導入された3件の出所と書庫のハッシュを照合する。
+    while read -r digest archive; do \
+        stem="${archive%.conda}"; \
+        record="${MAMBA_ROOT_PREFIX}/envs/ud2/conda-meta/${stem%.tar.bz2}.json"; \
+        grep -Fq "file:///tmp/ud2-channel/linux-64/${archive}" "${record}"; \
+        grep -Fq "${digest}" "${record}"; \
+    done < linux-64/SHA256SUMS; \
+    cd /; rm -rf /tmp/ud2-channel; \
     ud2_bin="${MAMBA_ROOT_PREFIX}/envs/ud2/lib/python3.10/site-packages/unidock_engine/api/python/bin/ud2"; \
     actual_bytes="$(stat -c %s "${ud2_bin}")"; \
     test "${actual_bytes}" = "${UD2_BINARY_BYTES}" \

@@ -83,7 +83,7 @@ jobs:
       # ゴールデンの更新は環境変数でしか行えず、更新すると必ず失敗するので
       # CI で黙って書き換わることはない。
       - name: テスト（CPU で動くものすべて）
-        run: uv run pytest -m "not gpu and not multigpu and not legacy_compare" -q
+        run: uv run pytest -m "not gpu and not multigpu" -q
 
       - name: 組み上がったコマンドが動く
         run: |
@@ -129,22 +129,29 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # **公開するのは main とリリースタグだけ。** 開発分岐（implementation など）の
-      # push では組んで検査するだけで、GHCR には何も押さない。
-      # これを `github.event_name != 'pull_request'` にしていたため、ドラフトの
-      # コミットが `:cpu` と `:cpu-0.1.0` として公開され、README どおりに pull した
-      # 利用者に未マージの版が届いていた。
-      - name: 公開するかどうかを決める
+      # main は移動タグ、版と一致する v* タグは版タグを更新する。
+      # それぞれコミット SHA も付ける。手動実行や PR では公開しない。
+      - name: 版と公開先を確認する
         id: publish
         run: |
-          if [ "${{ github.ref }}" = "refs/heads/main" ] \
-            || [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-            echo "GHCR に公開する（${{ github.ref }}）"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "公開しない（${{ github.ref }}）。組んで検査するだけ"
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          channel=none
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            case "$GITHUB_REF" in
+              refs/heads/main) channel=main ;;
+              refs/tags/v*)
+                if [ "$GITHUB_REF" != "refs/tags/v$version" ]; then
+                  echo "::error::タグ $GITHUB_REF は pyproject.toml の版 $version と一致しません"
+                  exit 1
+                fi
+                channel=release ;;
+            esac
           fi
+          {
+            echo "version=$version"
+            echo "channel=$channel"
+            if [ "$channel" = none ]; then echo "enabled=false"; else echo "enabled=true"; fi
+          } >> "$GITHUB_OUTPUT"
 
       - name: GHCR に入る
         if: steps.publish.outputs.enabled == 'true'
@@ -153,13 +160,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: 版を取る
-        id: version
-        run: |
-          version=$(grep -m1 '^version = ' pyproject.toml | cut -d'"' -f2)
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "版: ${version}"
 
       # タグの付け方（cpu と gpu で分ける）:
       #   :cpu            :gpu            最新
@@ -174,12 +174,12 @@ jobs:
           flavor: |
             latest=false
           tags: |
-            type=raw,value=${{ matrix.target }}
-            type=raw,value=${{ matrix.target }}-${{ steps.version.outputs.version }}
+            type=raw,value=${{ matrix.target }},enable=${{ steps.publish.outputs.channel == 'main' }}
+            type=raw,value=${{ matrix.target }}-${{ steps.publish.outputs.version }},enable=${{ steps.publish.outputs.channel == 'release' }}
             type=raw,value=${{ matrix.target }}-{{sha}}
-            type=raw,value=latest,enable=${{ matrix.target == 'cpu' && github.ref == 'refs/heads/main' }}
+            type=raw,value=latest,enable=${{ matrix.target == 'cpu' && steps.publish.outputs.channel == 'main' }}
           labels: |
-            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.version=${{ steps.publish.outputs.version }}
 
       - name: 組んで（main と版のタグなら）押す
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
