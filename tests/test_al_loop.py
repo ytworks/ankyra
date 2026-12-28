@@ -11,8 +11,10 @@
 
 from __future__ import annotations
 
+import ast
 import pickle
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -129,7 +131,8 @@ class CountingRandom:
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
 
     def __getattr__(self, name: str) -> Any:
-        attribute = getattr(self._inner, name)
+        # np.random の sample と ranf は RandomState.random_sample の別名。
+        attribute = getattr(self._inner, "random_sample" if name in {"ranf", "sample"} else name)
         if not callable(attribute):
             return attribute
 
@@ -141,14 +144,103 @@ class CountingRandom:
 
 
 @pytest.fixture
-def counting_random(monkeypatch: pytest.MonkeyPatch) -> Any:
+def counting_random(monkeypatch: pytest.MonkeyPatch) -> Iterator[CountingRandom]:
     import numpy.random.mtrand as mtrand
 
-    counter = CountingRandom(mtrand._rand)
+    original = mtrand._rand
+    state = original.get_state()
+    counter = CountingRandom(original)
     monkeypatch.setattr(mtrand, "_rand", counter)
-    monkeypatch.setattr(np.random, "rand", counter.rand)
-    monkeypatch.setattr(np.random, "seed", counter.seed)
-    return counter
+    # import 時に _rand のメソッドへ束縛された関数も直接差し替える。
+    for name, function in vars(np.random).items():
+        if name in {"get_state", "set_state"}:
+            continue
+        if getattr(function, "__self__", None) is original or name in {"seed", "ranf", "sample"}:
+            monkeypatch.setattr(np.random, name, getattr(counter, name))
+    try:
+        yield counter
+    finally:
+        original.set_state(state)
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("randint", (5,)),
+        ("shuffle", ([1, 2, 3],)),
+        ("choice", (4,)),
+        ("normal", ()),
+        ("uniform", ()),
+        ("random", ()),
+        ("random_sample", ()),
+        ("sample", ()),
+        ("ranf", ()),
+    ],
+)
+def test_random_monitor_detects_extra_draws(
+    counting_random: CountingRandom, name: str, args: tuple[Any, ...]
+) -> None:
+    getattr(np.random, name)(*args)
+    assert counting_random.calls == [(name, args)]
+
+
+def random_references(source: str) -> list[int]:
+    """別名を付けた import も拾い、コメントや docstring は除く。"""
+    tree = ast.parse(source)
+    aliases = {"np", "numpy"}
+    references: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "numpy":
+                    aliases.add(alias.asname or alias.name)
+                elif alias.name == "numpy.random" or alias.name.startswith("numpy.random."):
+                    references.append(node.lineno)
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.module
+            and (
+                node.module == "numpy.random"
+                or node.module.startswith("numpy.random.")
+                or (node.module == "numpy" and any(a.name in {"random", "*"} for a in node.names))
+            )
+        ):
+            references.append(node.lineno)
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "random"
+            and isinstance(node.value, ast.Name)
+            and node.value.id in aliases
+        ):
+            references.append(node.lineno)
+    return references
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import numpy as n\nn.random.rand()",
+        "import numpy.random as rng",
+        "from numpy import random as r",
+        "from numpy.random import choice",
+        "from numpy.random.mtrand import _rand",
+    ],
+)
+def test_random_reference_detector(source: str) -> None:
+    assert random_references(source)
+    assert not random_references('"""np.random.rand()"""\n# from numpy import random')
+
+
+def test_only_rng_module_accesses_numpy_random() -> None:
+    package = Path(__file__).resolve().parents[1] / "src/ankyra"
+    violations = [
+        f"{path.relative_to(package)}:{line}"
+        for path in package.rglob("*.py")
+        if path != package / "al/rng.py"
+        for line in random_references(path.read_text(encoding="utf-8"))
+    ]
+    assert not violations, violations
 
 
 def test_random_consumption_shape(tmp_path: Path, counting_random: Any) -> None:

@@ -308,9 +308,7 @@ def test_argument_schema_matches_the_real_parser() -> None:
         assert "default" not in entry
 
 
-def test_every_command_output_matches_its_schema(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_dry_run_output_matches_its_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """**実際の CLI の出力を、対応するスキーマで検証する。**
 
     スキーマを登録しただけでは意味がない。`--dry-run` は本番と別の形なので
@@ -354,38 +352,51 @@ def test_every_command_output_matches_its_schema(
             model.model_validate({})
 
 
-def test_dock_result_schema_validates_a_real_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("partial", [False, True])
+def test_real_command_outputs_match_schemas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool
 ) -> None:
-    """結果のスキーマが**実際の出力**に適合する（偽のエンジンで1件）。"""
-    from ankyra.schemas import DockResult
+    """Vina の外部実行だけを差し替え、標準出力そのものを検査する。"""
+    from ankyra.engines import vina
+    from ankyra.engines.base import DockOutcome
+    from ankyra.schemas import AlResult, DockResult, PrepLigandsResult, PrepReceptorResult
 
+    def score(compound_id: str, ligand: Path, **kwargs: object) -> DockOutcome:
+        assert ligand.is_file()
+        return DockOutcome(compound_id, score=-4.5)
+
+    monkeypatch.setattr(vina, "vina_binary", lambda: "vina")
+    monkeypatch.setattr(vina, "dock_one", score)
+    monkeypatch.setenv("ANKYRA_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.chdir(tmp_path)
+    receptor = tmp_path / "receptor.pdbqt"
+    receptor.write_bytes((FIXTURES / "receptor.prepared.pdbqt").read_bytes())
     library = tmp_path / "lib.csv"
-    library.write_text("ID,SMILES\nA,CCO\n", encoding="utf-8")
-    code, stdout = run_main(
-        [
-            "dock",
-            "--engine",
-            "vina",
-            "--pdb",
-            str(FIXTURES / "receptor.pdb"),
-            "--libpath",
-            str(library),
-            "--boxfile",
-            str(FIXTURES / "box.csv"),
-            "--resultpath",
-            str(tmp_path / "out"),
-            "--dry-run",
-            "--json",
-        ]
-    )
-    assert code == ExitCode.OK, stdout
-    payload = json.loads(stdout)
-    # --dry-run は別の形なので、結果のスキーマは本番の形だけを受け持つ
-    assert payload["dry_run"] is True
-    # 本番の形は専用のテストで検証している（tests/test_dock_command.py）。
-    # ここではスキーマが読み込めて、必須キーが宣言されていることを見る
-    required = set(DockResult.model_json_schema(mode="serialization")["required"])
-    for key in ("engine", "summary", "failed", "n_failed", "engine_settings"):
-        assert key in required, f"{key} が必須になっていない"
+    library.write_text("ID,SMILES\nA,CCO\n" + ("B,C1\n" if partial else ""), encoding="utf-8")
+    common = ["--libpath", str(library), "--seed", "42", "--json"]
+    docking = [*common, "--pdb", str(receptor), "--boxfile", str(FIXTURES / "box.csv")]
+    expected = ExitCode.PARTIAL if partial else ExitCode.OK
+
+    code, stdout = run_main(["prep", "receptor", "--pdb", str(receptor), "--json"])
+    assert code == ExitCode.OK
+    assert PrepReceptorResult.model_validate(json.loads(stdout)).receptor.path == str(receptor)
+
+    code, stdout = run_main(["prep", "ligands", *common, "--outdir", "prepared"])
+    assert code == expected
+    ligands = PrepLigandsResult.model_validate(json.loads(stdout))
+    assert ligands.n_prepared == 1
+
+    code, stdout = run_main(["dock", *docking, "--resultpath", "dock"])
+    assert code == expected
+    dock = DockResult.model_validate(json.loads(stdout))
+    assert dock.summary.best_score == -4.5
+
+    code, stdout = run_main(["al", *docking, "--max-iter", "1", "--resultpath", "al"])
+    assert code == expected
+    al = AlResult.model_validate(json.loads(stdout))
+    assert al.n_scored == 1
+    assert len(al.cycles) == 1
+
+    for result in (ligands, dock, al):
+        assert result.n_failed == int(partial)
+        assert [item.id for item in result.failed] == (["B"] if partial else [])
