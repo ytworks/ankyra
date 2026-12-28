@@ -1,6 +1,6 @@
 """能動学習の再開（``--resume``）。PLAN.md §7.1 の設計をそのまま実装する。
 
-**書くのは1サイクルの手順10が終わった後**である（3.3.7 の10段の外側）。
+初期化直後（サイクル0）と各サイクルの手順10が終わった後に書く。
 サイクルの途中で落ちた場合、状態ファイルは1つ前のサイクルのままなので、
 **そのサイクルを丸ごとやり直す**。ドッキングは化合物1件ごとのキャッシュから
 返るので再計算にはならないが、学習はやり直す。
@@ -45,7 +45,7 @@ log = get_logger("al.checkpoint")
 STATE_FILENAME: Final[str] = "al_state.json"
 
 #: 形式の版。読めない形式を黙って読み違えないために入れる。
-STATE_FORMAT: Final[int] = 1
+STATE_FORMAT: Final[int] = 2
 
 #: 保存する化合物の鍵（``FP`` は作り直すので入れない）。
 SAVED_COMPOUND_KEYS: Final[tuple[str, ...]] = (
@@ -76,6 +76,10 @@ RESUME_CRITICAL_KEYS: Final[tuple[str, ...]] = (
     "min_score_cutoff",
     "max_score_cutoff",
     "n_repeat",
+    "num_modes",
+    "cpu_per_worker",
+    "is_dump",
+    "core_atom_mapping",
     "template_sdf",
     # 共通骨格の下限は**どの化合物が計算されるか**を変えるので、再開の可否に効く
     # （下限を変えて再開すると、旧条件で採点した結果がそのまま返っていた）
@@ -104,25 +108,46 @@ def _compound_to_record(compound: Compound) -> dict[str, Any]:
     for key in SAVED_COMPOUND_KEYS:
         value = compound[key]  # type: ignore[literal-required]
         # NaN は JSON で表せないので null にする（ドッキング失敗の表現）
-        if isinstance(value, float) and math.isnan(value):
+        if isinstance(value, float) and not math.isfinite(value):
             record[key] = None
         else:
             record[key] = value
     return record
 
 
+def _number(value: Any) -> float:
+    if value is None:
+        return float("nan")
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+        raise ValueError("スコアと統計には有限な数値または null が必要")
+    return float(value)
+
+
 def _record_to_compound(record: dict[str, Any], *, featurize: Any) -> Compound:
-    docking = record["Docking"]
     compound: Compound = {
         "ID": str(record["ID"]),
         "SMILES": str(record["SMILES"]),
         "FP": featurize(str(record["SMILES"])),
-        "Docking": float("nan") if docking is None else float(docking),
-        "Predict": float(record["Predict"]),
-        "Confidence": float(record["Confidence"]),
+        "Docking": _number(record["Docking"]),
+        "Predict": _number(record["Predict"]),
+        "Confidence": _number(record["Confidence"]),
         "Libname": str(record["Libname"]),
     }
     return compound
+
+
+def _record_to_chart_row(record: dict[str, Any]) -> ChartRow:
+    return ChartRow(
+        q0=_number(record["q0"]),
+        q25=_number(record["q25"]),
+        q50=_number(record["q50"]),
+        q75=_number(record["q75"]),
+        q100=_number(record["q100"]),
+        coeficient=_number(record["coeficient"]),
+        n_eval=int(record["n_eval"]),
+        n_remain=int(record["n_remain"]),
+        n_lib_total=int(record["n_lib_total"]),
+    )
 
 
 def save_state(
@@ -132,23 +157,28 @@ def save_state(
     settings: dict[str, Any],
     failures: list[dict[str, str]] | None = None,
 ) -> Path:
-    """状態を書き出す。**1サイクルの手順10が終わった後に呼ぶ。**"""
+    """選択前の初期状態と、各サイクル終了時の状態を書き出す。"""
     target = state_path(resultpath)
     payload = {
         "format": STATE_FORMAT,
         "cycle": state.cycle,
         "n_initial_library": state.n_initial_library,
+        "n_restart": state.n_restart,
         "settings": resume_settings(settings),
         "rng": get_state(),
-        "chart_rows": [asdict(row) for row in state.chart_rows],
+        "chart_rows": [
+            {key: value if math.isfinite(value) else None for key, value in asdict(row).items()}
+            for row in state.chart_rows
+        ],
         "docked": [_compound_to_record(item) for item in state.docked],
         "undocked": [_compound_to_record(item) for item in state.undocked],
-        "failures": failures or [],
+        "failures": state.failures if failures is None else failures,
         # 前処理や共通骨格で落ちた分。再開後も失敗の件数を保つ
         "excluded": list(state.excluded),
     }
     with atomic_write(target) as handle:
-        handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+        json.dump(payload, handle, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        handle.write("\n")
     log.debug(
         "サイクル %d の状態を書いた（計算済み %d 件 / 未計算 %d 件）",
         state.cycle,
@@ -159,63 +189,112 @@ def save_state(
     return target
 
 
-def load_state(
+def _invalid_constant(value: str) -> None:
+    raise ValueError(f"JSON の数値として無効な値: {value}")
+
+
+def read_checkpoint(
     resultpath: str | Path,
     *,
     settings: dict[str, Any],
-    featurize: Any,
-) -> ALState:
-    """状態を読み、乱数状態を戻す。読めない・合わない場合は終了コード2で止める。"""
+) -> dict[str, Any]:
+    """設定と形式を検査する。dry-run でも乱数や特徴量を扱わずに件数を読める。"""
     target = state_path(resultpath)
     if not target.is_file():
         raise UsageError(
-            ErrorCode.INVALID_ARGUMENT,
+            ErrorCode.RESUME_STATE_MISSING,
             f"再開するための状態ファイルが無い: {target}",
             "--resume は前回の実行が書いた状態ファイルを読む。"
             "chart_*.csv から復元はしない（文字列を経由して数値が劣化するため）。"
             "--resume を外して最初から走らせること",
         )
     try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        payload = json.loads(target.read_text(encoding="utf-8"), parse_constant=_invalid_constant)
+        if not isinstance(payload, dict):
+            raise ValueError("状態の最上位は辞書でなければならない")
+    except (OSError, ValueError) as error:
         raise UsageError(
-            ErrorCode.INVALID_ARGUMENT,
+            ErrorCode.RESUME_CONFIG_MISMATCH,
             f"状態ファイルが読めない: {target}（{error}）",
-            "壊れている場合は消して最初から走らせること",
+            "旧版のファイルならその版で再開するか、新しい --resultpath で --resume を外して実行すること",
         ) from error
 
     if payload.get("format") != STATE_FORMAT:
         raise UsageError(
-            ErrorCode.INVALID_ARGUMENT,
+            ErrorCode.RESUME_CONFIG_MISMATCH,
             f"状態ファイルの形式が {payload.get('format')} で、"
             f"この版が読めるのは {STATE_FORMAT} である",
-            "版を揃えるか、消して最初から走らせること",
+            "以前の版を使うか、新しい --resultpath で --resume を外して実行すること",
         )
 
     wanted = resume_settings(settings)
-    stored = payload.get("settings", {})
+    stored = payload.get("settings")
+    if (
+        not isinstance(stored, dict)
+        or not isinstance(payload.get("rng"), dict)
+        or any(
+            not isinstance(payload.get(name), list)
+            for name in ("docked", "undocked", "chart_rows", "excluded", "failures")
+        )
+        or any(
+            not isinstance(payload.get(name), int) or payload[name] < 0
+            for name in ("cycle", "n_initial_library", "n_restart")
+        )
+    ):
+        raise UsageError(
+            ErrorCode.RESUME_CONFIG_MISMATCH,
+            f"状態ファイルの構造が不正である: {target}",
+            "前回の状態ファイルを復元するか、新しい --resultpath で実行すること",
+        )
     changed = [
         f"{key}: {stored.get(key)!r} → {wanted[key]!r}"
         for key in RESUME_CRITICAL_KEYS
-        if stored.get(key) != wanted[key]
+        if key not in stored or stored[key] != wanted[key]
     ]
     if changed:
         raise UsageError(
-            ErrorCode.CONFLICTING_ARGUMENTS,
+            ErrorCode.RESUME_CONFIG_MISMATCH,
             "前回と設定が違うので再開できない: " + " / ".join(changed),
             "同じ設定で再開するか、別の --resultpath で新しく始めること。"
             "--max-iter と --resultpath は変えてよい（回す回数を増やすのが再開の用途）",
         )
 
-    set_state(payload["rng"])
-    state = ALState(
-        cycle=int(payload["cycle"]),
-        docked=[_record_to_compound(item, featurize=featurize) for item in payload["docked"]],
-        undocked=[_record_to_compound(item, featurize=featurize) for item in payload["undocked"]],
-        chart_rows=[ChartRow(**row) for row in payload["chart_rows"]],
-        n_initial_library=int(payload["n_initial_library"]),
-        excluded=list(payload.get("excluded", [])),
-    )
+    return payload
+
+
+def load_state(
+    resultpath: str | Path,
+    *,
+    settings: dict[str, Any],
+    featurize: Any,
+) -> ALState:
+    """状態を読み、特徴量を作り直してから乱数状態を戻す。"""
+    payload = read_checkpoint(resultpath, settings=settings)
+    try:
+        state = ALState(
+            cycle=payload["cycle"],
+            docked=[_record_to_compound(item, featurize=featurize) for item in payload["docked"]],
+            undocked=[
+                _record_to_compound(item, featurize=featurize) for item in payload["undocked"]
+            ],
+            chart_rows=[_record_to_chart_row(row) for row in payload["chart_rows"]],
+            n_initial_library=payload["n_initial_library"],
+            n_restart=payload["n_restart"],
+            excluded=payload["excluded"],
+            failures=payload["failures"],
+        )
+        if any(
+            not isinstance(item, dict) or "id" not in item or "reason" not in item
+            for item in [*state.excluded, *state.failures]
+        ):
+            raise ValueError("失敗の記録が不正である")
+        set_state(payload["rng"])
+    except (TypeError, KeyError, AttributeError, IndexError, OverflowError, ValueError) as error:
+        raise UsageError(
+            ErrorCode.RESUME_CONFIG_MISMATCH,
+            f"状態ファイルを復元できない: {state_path(resultpath)}（{error}）",
+            "前回の状態ファイルを復元するか、新しい --resultpath で実行すること",
+        ) from error
     log.info(
         "サイクル %d まで完了した状態から再開する（計算済み %d 件 / 未計算 %d 件）",
         state.cycle,
@@ -236,6 +315,7 @@ __all__ = [
     "STATE_FILENAME",
     "STATE_FORMAT",
     "load_state",
+    "read_checkpoint",
     "resume_settings",
     "save_state",
     "state_path",

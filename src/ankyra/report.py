@@ -81,9 +81,9 @@ class SetStats:
 def compute_set_stats(compounds: Sequence[Compound]) -> SetStats:
     """相関係数・R2・誤差・スコアの最大最小・件数を出す。
 
-    ``Docking`` が ``NaN`` の化合物は除く（3.3.8）。
+    実測値と予測値が両方とも有限な組だけを使う。
     """
-    usable = finite_docking(compounds)
+    usable = [c for c in finite_docking(compounds) if math.isfinite(c["Predict"])]
     if len(usable) < 2:
         return SetStats(
             n=len(usable),

@@ -100,6 +100,10 @@ class ALState:
     chart_rows: list[ChartRow] = field(default_factory=list)
     #: 初期化合物リストの件数（1サイクル目の件数に効く）。
     n_initial_library: int = 0
+    #: --restart-path から取り込んだ件数。再開時も最初の値を使う。
+    n_restart: int = 0
+    #: エンジンが返した失敗の詳細。Docking の NaN だけでは原因を復元できない。
+    failures: list[dict[str, str]] = field(default_factory=list)
     #: 前処理や共通骨格で落ちた化合物。**再開後も件数を保つため状態に持つ。**
     excluded: list[dict[str, str]] = field(default_factory=list)
 

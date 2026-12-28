@@ -314,3 +314,83 @@ def test_rng_state_is_stored_as_integers(tmp_path: Path) -> None:
     assert all(isinstance(value, int) for value in stored["key"])
     # JSON を通しても1ビットも変わらない
     assert json.loads(json.dumps(stored))["key"] == stored["key"]
+
+
+def test_strict_json_preserves_missing_stats_and_failures(tmp_path: Path) -> None:
+    import math
+
+    from ankyra.report import make_chart_row
+
+    compounds, _ = build_library()
+    item = compounds[0]
+    item["Docking"] = float("nan")
+    item["Predict"] = float("inf")
+    item["Confidence"] = float("-inf")
+    state = ALState(
+        docked=[item],
+        cycle=1,
+        n_restart=1,
+        chart_rows=[make_chart_row([item], [])],
+        failures=[{"id": item["ID"], "reason": "engine_failed", "detail": "test"}],
+    )
+    path = save_state(tmp_path, state, settings=SETTINGS)
+    stored = json.loads(path.read_text(), parse_constant=pytest.fail)
+    assert stored["chart_rows"][0]["q50"] is None
+    assert stored["docked"][0]["Confidence"] is None
+    loaded = load_state(tmp_path, settings=SETTINGS, featurize=featurize_from_library(compounds))
+    assert math.isnan(loaded.docked[0]["Predict"]) and math.isnan(loaded.docked[0]["Confidence"])
+    assert math.isnan(loaded.chart_rows[0].q50)
+    assert loaded.n_restart == 1 and loaded.failures == state.failures
+    assert loaded.chart_rows[0].to_line() == state.chart_rows[0].to_line()
+
+
+def test_statistics_require_finite_pairs() -> None:
+    from ankyra.report import compute_set_stats
+
+    compounds, _ = build_library()
+    for item, prediction in zip(
+        compounds[:4], (float("nan"), float("inf"), -3.0, -4.0), strict=True
+    ):
+        item["Docking"] = -3.0
+        item["Predict"] = prediction
+    stats = compute_set_stats(compounds[:4])
+    assert stats.n == 2
+    assert stats.mse_reported_as_rmse == 0.5
+    assert compute_set_stats(compounds[:2]).n == 0
+
+
+@pytest.mark.parametrize("line", ['{"id":"A","score":null,"poses":[{"bad":1}]}', "{", "null"])
+def test_progress_rejects_invalid_records(tmp_path: Path, line: str) -> None:
+    from ankyra.errors import ErrorCode
+    from ankyra.io.results import load_progress
+
+    path = tmp_path / "progress.jsonl"
+    data = line + '\n{"id":"B","score":-1}\n'
+    path.write_text(data)
+    with pytest.raises(UsageError) as caught:
+        load_progress(path)
+    assert caught.value.code == ErrorCode.RESUME_CONFIG_MISMATCH
+    assert path.read_text() == data
+
+
+def test_progress_repair_is_safe_for_later_appends_and_input_subsets(tmp_path: Path) -> None:
+    from ankyra.engines.base import DockOutcome
+    from ankyra.io.results import ProgressStamp, append_progress, load_progress
+
+    path = tmp_path / "progress.jsonl"
+    old = ProgressStamp({"A": "CCC", "B": "CCO"}, "test")
+    new = ProgressStamp({"B": "CCO", "C": "CCN"}, "test")
+    append_progress(path, [DockOutcome("A", -1), DockOutcome("B", -2)], stamp=old)
+    with path.open("ab") as handle:
+        handle.write(b'{"id":"C","score":')
+    before = path.read_bytes()
+    assert list(load_progress(path, stamp=new, repair_tail=False)) == ["B"]
+    assert path.read_bytes() == before
+    assert list(load_progress(path, stamp=new)) == ["B"]
+    append_progress(
+        path, [DockOutcome("C", error="conversion", failure_reason="sdf_failed")], stamp=new
+    )
+    complete = load_progress(path, stamp=new)
+    assert list(complete) == ["B", "C"]
+    assert complete["C"].failure_reason == "sdf_failed"
+    assert list(load_progress(path)) == ["A", "B", "C"]
