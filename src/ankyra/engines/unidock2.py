@@ -511,7 +511,6 @@ class MultiGpuUniDock2Engine:
             discover_gpus,
             resolve_gpus,
             run_batches,
-            visible_device_mask,
         )
 
         self.used_initial_batch = None
@@ -524,24 +523,23 @@ class MultiGpuUniDock2Engine:
         binary = unidock2_binary()
         gpus = list(self.gpus) if self.gpus else resolve_gpus(None)
         found = {gpu.index: gpu for gpu in discover_gpus()}
-        # Python から GPU 番号を直接渡した場合も、親のマスクを子で広げない。
-        if set(gpus).difference(found):
-            allowed = visible_device_mask()
-            if allowed is not None and set(gpus).difference(allowed):
-                raise EnvironmentNotReady(
-                    ErrorCode.NO_GPU,
-                    "許可されていない GPU が指定された",
-                    "CUDA_VISIBLE_DEVICES の範囲内で GPU を指定すること",
-                )
+        # discover_gpus は親プロセスの CUDA_VISIBLE_DEVICES で絞り込み済み。
+        unknown = set(gpus).difference(found)
+        if unknown:
+            raise EnvironmentNotReady(
+                ErrorCode.NO_GPU,
+                f"利用できない GPU が指定された（{sorted(unknown)}）",
+                "ankyra doctor --json で確認し、利用できる GPU 番号を指定すること",
+            )
         version = _engine_version(binary)
         cancelled = threading.Event()
 
         def new_tuner(gpu: int, bucket: str) -> BatchTuner:
-            info = found.get(gpu)
+            info = found[gpu]
             return BatchTuner(
-                gpu_name=info.name if info else "unknown",
-                gpu_memory_mib=info.memory_total_mib if info else 0,
-                gpu_free_mib=info.memory_free_mib if info else None,
+                gpu_name=info.name,
+                gpu_memory_mib=info.memory_total_mib,
+                gpu_free_mib=info.memory_free_mib,
                 search_mode=self.settings.search_mode,
                 bucket=bucket,
                 engine_version=version,

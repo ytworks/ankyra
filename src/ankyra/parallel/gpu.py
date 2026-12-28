@@ -350,6 +350,9 @@ class BatchTuner:
     use_cache: bool = True
     current: int = field(init=False)
     limit: int = field(init=False)
+    _baseline: int | None = field(init=False)
+    _grew: bool = field(default=False, init=False)
+    _oom_size: int | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         if not 0 < self.vram_fraction <= 1 or self.max_batch_size < 1 or self.initial < 1:
@@ -373,13 +376,30 @@ class BatchTuner:
             scale = budget / _REFERENCE_VRAM_MIB
         self.limit = max(1, min(self.max_batch_size, round(DEFAULT_MAX_BATCH * scale)))
         start = round(self.initial * min(1.0, scale))
-        learned = self._load().get(self.key)
-        if isinstance(learned, int) and not isinstance(learned, bool) and learned > 0:
-            start = learned
-        self.current = max(1, min(start, self.limit))
+        learned = self._cached_size(self._load())
+        self.current = max(1, min(learned or start, self.limit))
+        # 実行時の上限を適用する前の履歴を保存時の比較に使う。
+        self._baseline = learned
+
+    def _cached_size(self, records: Mapping[str, Any]) -> int | None:
+        value = records.get(self.key)
+        return value if type(value) is int and value > 0 else None
 
     def apply_batch_size(self, count: int) -> None:
         """明示した件数を初期値かつ上限にする。自動調整の履歴に混ぜない。"""
+        if count > self.limit:
+            reason = (
+                "--max-batch-size"
+                if self.limit == self.max_batch_size
+                else "空き VRAM と --vram-fraction"
+            )
+            log.warning(
+                "--batch-size %d を %s の制約で %d 件に制限する",
+                count,
+                reason,
+                self.limit,
+                extra={"requested_batch_size": count, "batch_size": self.limit, "reason": reason},
+            )
         self.limit = max(1, min(count, self.limit))
         self.current = self.limit
         self.cache_path = None
@@ -406,6 +426,7 @@ class BatchTuner:
         before = self.current
         self.current = min(self.limit, max(before + 1, int(before * GROWTH_FACTOR)))
         if self.current != before:
+            self._grew = True
             log.debug("投入件数を %d から %d に増やす", before, self.current)
         return self.current
 
@@ -413,6 +434,7 @@ class BatchTuner:
         """メモリ不足だったので件数を半分にする。"""
         before = self.current
         self.current = max(1, min(before, attempted or before) // 2)
+        self._oom_size = min(self.current, self._oom_size or self.current)
         log.warning(
             "メモリ不足とみて投入件数を %d から %d に減らす",
             before,
@@ -421,6 +443,16 @@ class BatchTuner:
         )
         return self.current
 
+    def cache_update(self) -> int | None:
+        """同じ実行内での再拡大より、実際の OOM による縮小を優先する。"""
+        if self.cache_path is None:
+            return None
+        if self._oom_size is not None:
+            return self._oom_size
+        if self._grew and self.current > (self._baseline or 0):
+            return self.current
+        return None
+
     def save(self) -> None:
         """学習した件数を書き出す。
 
@@ -428,7 +460,8 @@ class BatchTuner:
         結果には影響しない。キャッシュの置き場所に書けない環境（読み取り専用で
         マウントした ``/work`` など）でドッキングそのものを失敗させるのは不当。
         """
-        if self.cache_path is None:
+        update = self.cache_update()
+        if self.cache_path is None or update is None:
             return
         from ankyra.io.atomic import atomic_write
 
@@ -440,11 +473,22 @@ class BatchTuner:
             with lock.open("a") as handle:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
                 records = self._load()
-                records[self.key] = self.current
+                latest = self._cached_size(records)
+                if latest is not None:
+                    # 別プロセスが拡大後に OOM で縮小した値は、元の値より大きい場合もある。
+                    # 記録が変わっていたら古い成功記録は捨て、OOM 同士は小さい方を残す。
+                    if latest != self._baseline:
+                        if self._oom_size is None:
+                            return
+                        update = min(update, latest)
+                    if latest == update:
+                        return
+                records[self.key] = update
                 with atomic_write(self.cache_path) as output:
                     output.write(
                         json.dumps(records, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
                     )
+                self._baseline = update
         except OSError as error:
             log.warning(
                 "投入件数のキャッシュを書けないので記録しない: %s（%s）",
@@ -707,14 +751,17 @@ def run_batches(
             for path in dirs.values():
                 shutil.rmtree(path, ignore_errors=True)
 
-    # 同型 GPU の同一区分に複数の値がある場合は控えめな件数を残す。
-    records: dict[tuple[Path | None, str], BatchTuner] = {}
+    # 同一キーでは OOM 後の最小件数を優先し、成功だけなら最大の成長値を使う。
+    updates: dict[tuple[Path | None, str], list[BatchTuner]] = {}
     for active in tuners.values():
-        cache_key = (active.cache_path, active.key)
-        if cache_key not in records or active.current < records[cache_key].current:
-            records[cache_key] = active
-    for active in records.values():
-        active.save()
+        if active.cache_update() is not None:
+            updates.setdefault((active.cache_path, active.key), []).append(active)
+    for candidates in updates.values():
+        reductions = [t for t in candidates if t._oom_size is not None]
+        if reductions:
+            min(reductions, key=lambda t: t._oom_size or t.current).save()
+        else:
+            max(candidates, key=lambda t: t.current).save()
     return results
 
 

@@ -333,8 +333,10 @@ def run_dock(
             outcomes = impl.dock(request, on_progress=record)
             for outcome in outcomes:
                 record(outcome)
-            if outcomes:
-                merge_engine_settings(engine_settings, impl.describe())
+            # 停止後に一括 OOM が返ると、投入済みでも確定結果が無い場合がある。
+            actual = impl.describe()
+            if outcomes or actual.get("gpus"):
+                merge_engine_settings(engine_settings, actual)
 
     ordered = [results[cid] for cid in ids if cid in results]
     result_path = outdir / DOCK_RESULT_FILENAME
