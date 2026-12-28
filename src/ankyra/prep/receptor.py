@@ -24,12 +24,14 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from importlib import metadata
 from pathlib import Path
 from typing import Final, Literal
 
 from ankyra.errors import AnkyraError, EnvironmentNotReady, ErrorCode, InputError
+from ankyra.io.atomic import atomic_copy
 from ankyra.logging_setup import get_logger
-from ankyra.prep.cache import PrepCache
+from ankyra.prep.cache import PrepCache, file_sha256
 
 log = get_logger("prep.receptor")
 
@@ -107,85 +109,70 @@ def _run_tool(command: list[str], *, timeout_s: float, what: str, cwd: Path | No
     return output
 
 
-def _to_pdbqt(pdb: Path, outdir: Path, *, timeout_s: float) -> tuple[Path, str]:
-    """PDB を PDBQT にする。Meeko を第一選択、無ければ Open Babel。"""
-    meeko = shutil.which("mk_prepare_receptor.py") or shutil.which("mk_prepare_receptor")
-    if meeko is not None:
-        name = _CACHE_FILENAME["pdbqt"]
-        # Meeko は出力先を作業ディレクトリ基準で書くので、cwd を渡して相対名で書かせる
-        _run_tool(
-            [meeko, "--read_pdb", str(pdb.resolve()), "-p", name],
-            timeout_s=timeout_s,
-            what="受容体の PDBQT 化（Meeko）",
-            cwd=outdir,
+def receptor_tool(fmt: ReceptorFormat) -> tuple[str, str] | None:
+    """doctor と変換・キャッシュ判定で同じ実行ファイルを選ぶ。"""
+    candidates = (
+        (("unidock2", "unidock2"),)
+        if fmt == "dms"
+        else (
+            ("meeko", "mk_prepare_receptor.py"),
+            ("meeko", "mk_prepare_receptor"),
+            ("openbabel", "obabel"),
         )
-        produced = outdir / name
-        if not produced.is_file():
-            raise AnkyraError(
-                ErrorCode.RECEPTOR_PREPARATION_FAILED,
-                f"Meeko が PDBQT を出力しなかった: {produced}",
-                "受容体の PDB に欠損残基が無いか確認すること",
-            )
-        return produced, "meeko"
-
-    obabel = shutil.which("obabel")
-    if obabel is not None:
-        produced = outdir / _CACHE_FILENAME["pdbqt"]
-        # Open Babel 経路では Gasteiger 電荷を使う（指示書5.1 のフォールバック）
-        _run_tool(
-            [
-                obabel,
-                str(pdb.resolve()),
-                "-O",
-                str(produced),
-                "-xr",
-                "--partialcharge",
-                "gasteiger",
-            ],
-            timeout_s=timeout_s,
-            what="受容体の PDBQT 化（Open Babel）",
-        )
-        if not produced.is_file():
-            raise AnkyraError(
-                ErrorCode.RECEPTOR_PREPARATION_FAILED,
-                f"Open Babel が PDBQT を出力しなかった: {produced}",
-                "受容体の PDB が読めるか確認すること",
-            )
-        return produced, "openbabel"
-
-    raise EnvironmentNotReady(
-        ErrorCode.DEPENDENCY_NOT_FOUND,
-        "受容体を PDBQT にする道具が無い（Vina は PDBQT しか受け取らない）",
-        "pip install meeko gemmi を入れること（または micromamba install -c conda-forge openbabel）",
     )
+    for tool, binary in candidates:
+        path = shutil.which(binary)
+        if path is not None:
+            return tool, str(Path(path).absolute())
+    return None
 
 
-def _to_dms(pdb: Path, outdir: Path, *, timeout_s: float) -> tuple[Path, str]:
-    """PDB を DMS にする。``unidock2 protein_prep`` を使う。
-
-    DMS を受容体として渡すと Uni-Dock2 の前処理が飛ぶ（段階0で実証済み）。
-    """
-    unidock2 = shutil.which("unidock2")
-    if unidock2 is None:
-        raise EnvironmentNotReady(
-            ErrorCode.ENGINE_NOT_FOUND,
-            "unidock2 が PATH に無いので受容体を DMS にできない",
-            "`ankyra doctor --json` で unidock2 の導入方法を確認すること",
+def _tool_version(tool: str, path: str) -> str:
+    if tool == "meeko":
+        try:
+            return metadata.version("meeko")
+        except metadata.PackageNotFoundError:
+            pass
+    try:
+        arg = "-V" if tool == "openbabel" else "--version"
+        version = subprocess.run(
+            [path, arg], capture_output=True, text=True, timeout=15, check=False
         )
-    produced = outdir / _CACHE_FILENAME["dms"]
-    # protein_prep は -o のパスを尊重する（docking 側は中間ディレクトリに出すので使わない）
-    _run_tool(
-        [unidock2, "protein_prep", "-r", str(pdb.resolve()), "-o", str(produced)],
-        timeout_s=timeout_s,
-        what="受容体の DMS 化（unidock2 protein_prep）",
-    )
+        output = (version.stdout or version.stderr).strip()
+        if version.returncode == 0 and output:
+            return output.splitlines()[-1]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "sha256:" + file_sha256(path)
+
+
+def _convert(
+    pdb: Path,
+    outdir: Path,
+    fmt: ReceptorFormat,
+    tool: str,
+    executable: str,
+    *,
+    timeout_s: float,
+) -> Path:
+    """キャッシュキーを決めた実行ファイルをそのまま変換にも使う。"""
+    name = _CACHE_FILENAME[fmt]
+    produced = outdir / name
+    source = str(pdb.resolve())
+    if tool == "meeko":
+        command = [executable, "--read_pdb", source, "-p", name]
+    elif tool == "openbabel":
+        command = [executable, source, "-O", str(produced), "-xr", "--partialcharge", "gasteiger"]
+    else:
+        command = [executable, "protein_prep", "-r", source, "-o", str(produced)]
+    _run_tool(command, timeout_s=timeout_s, what=f"受容体の {fmt.upper()} 化（{tool}）", cwd=outdir)
     if not produced.is_file():
         raise AnkyraError(
             ErrorCode.RECEPTOR_PREPARATION_FAILED,
-            f"unidock2 protein_prep が DMS を出力しなかった: {produced}",
-            "受容体の PDB から水分子やヘテロ原子を除いて試すこと",
+            f"{tool} が {fmt.upper()} を出力しなかった: {produced}",
+            "受容体の PDB が読めるか、欠損残基が無いか確認すること",
         )
-    return produced, "unidock2"
+    return produced
 
 
 def prepared_filename(source: Path, fmt: ReceptorFormat) -> str:
@@ -242,8 +229,32 @@ def prepare_receptor(
         )
 
     entry = None
+    selected = receptor_tool(fmt)
+    if selected is None:
+        if fmt == "dms":
+            raise EnvironmentNotReady(
+                ErrorCode.ENGINE_NOT_FOUND,
+                "unidock2 が PATH に無いので受容体を DMS にできない",
+                "`ankyra doctor --json` で unidock2 の導入方法を確認すること",
+            )
+        raise EnvironmentNotReady(
+            ErrorCode.DEPENDENCY_NOT_FOUND,
+            "受容体を PDBQT にする道具が無い（Vina は PDBQT しか受け取らない）",
+            "pip install meeko gemmi を入れること（または micromamba install -c conda-forge openbabel）",
+        )
+
+    tool, executable = selected
     if cache is not None:
-        entry = cache.entry(inputs=[source], settings={"format": fmt})
+        version = _tool_version(tool, executable)
+        entry = cache.entry(
+            inputs=[source],
+            settings={
+                "format": fmt,
+                "tool": tool,
+                "version": version,
+                "executable": executable,
+            },
+        )
         name = _CACHE_FILENAME[fmt]
         if not force and entry.has(name):
             log.info(
@@ -262,12 +273,7 @@ def prepare_receptor(
 
     with tempfile.TemporaryDirectory(prefix="ankyra-receptor-") as work:
         workdir = Path(work)
-        # Meeko は作業ディレクトリ基準で書くので、そこで走らせる
-        produced, tool = (
-            _to_pdbqt(source, workdir, timeout_s=timeout_s)
-            if fmt == "pdbqt"
-            else _to_dms(source, workdir, timeout_s=timeout_s)
-        )
+        produced = _convert(source, workdir, fmt, tool, executable, timeout_s=timeout_s)
         log.info(
             "受容体を %s にした（%s）: %s",
             fmt,
@@ -278,7 +284,12 @@ def prepare_receptor(
         if cache is not None and entry is not None:
             cache.prepare_directory(
                 entry,
-                meta={"source": str(source.resolve()), "format": fmt, "tool": tool},
+                meta={
+                    "source": str(source.resolve()),
+                    "format": fmt,
+                    "tool": tool,
+                    "version": version,
+                },
             )
             stored = cache.store(entry, _CACHE_FILENAME[fmt], produced)
             return PreparedReceptor(
@@ -309,7 +320,7 @@ def prepare_receptor(
                 "残したいなら既存のファイルを移すか、--no-cache を外して"
                 "キャッシュ（~/.cache/ankyra）に置くこと",
             )
-        shutil.copyfile(produced, final)
+        atomic_copy(produced, final)
         return PreparedReceptor(path=final, format=fmt, source=source, tool=tool, from_cache=False)
 
 
@@ -319,4 +330,5 @@ __all__ = [
     "ReceptorFormat",
     "prepare_receptor",
     "prepared_filename",
+    "receptor_tool",
 ]

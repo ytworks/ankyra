@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
+from unittest.mock import Mock
 
 import pytest
 
@@ -131,6 +135,37 @@ def test_store_leaves_no_partial_file(tmp_path: Path) -> None:
     cache.store(entry, "r.dms", produced)
     names = sorted(p.name for p in entry.directory.iterdir())
     assert names == ["r.dms"], f"中途半端なファイルが残っている: {names}"
+
+
+def test_concurrent_store_uses_distinct_temps_without_changing_umask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同じ鍵への保存が置換直前に重なっても、どちらか一方の完全な内容が残る。"""
+    cache = PrepCache(tmp_path / "cache")
+    entry = cache.entry(inputs=[write(tmp_path / "r.pdb", "ATOM\n")], settings={})
+    sources = [write(tmp_path / f"{letter}.dms", letter * 8192) for letter in "AB"]
+    target = entry.path("r.dms")
+    barrier = Barrier(2, timeout=10)
+    temps: list[Path] = []
+    replace = os.replace
+
+    def synchronized_replace(source: Path, destination: Path) -> None:
+        assert destination == target
+        temps.append(source)
+        barrier.wait()
+        replace(source, destination)
+
+    umask = Mock(side_effect=AssertionError("プロセス全体の umask を変更してはいけない"))
+    monkeypatch.setattr(os, "umask", umask)
+    monkeypatch.setattr(os, "replace", synchronized_replace)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(cache.store, entry, "r.dms", source) for source in sources]
+        assert [future.result() for future in futures] == [target, target]
+
+    umask.assert_not_called()
+    assert len(set(temps)) == 2
+    assert target.read_bytes() in {source.read_bytes() for source in sources}
+    assert list(entry.directory.iterdir()) == [target]
 
 
 def test_clear_and_size(tmp_path: Path) -> None:

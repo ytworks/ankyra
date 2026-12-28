@@ -23,7 +23,7 @@ from typing import Any, Final
 
 from ankyra import ENV_PREFIX, PROGRAM_NAME
 from ankyra.errors import EnvironmentNotReady, ErrorCode
-from ankyra.io.atomic import atomic_write
+from ankyra.io.atomic import atomic_copy, atomic_write
 from ankyra.logging_setup import get_logger
 
 log = get_logger("prep.cache")
@@ -145,9 +145,7 @@ class PrepCache:
         """
         ensure_directory(entry.directory)
         target = entry.path(name)
-        temporary = entry.path(f".{name}.incoming")
-        shutil.copyfile(source, temporary)
-        os.replace(temporary, target)
+        atomic_copy(source, target)
         return target
 
     def clear(self) -> int:
