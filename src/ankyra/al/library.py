@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -29,7 +30,14 @@ from ankyra.al.compound import (
     Compound,
     make_compound,
 )
-from ankyra.io.library import DEFAULT_ID_COLUMN, DOCKING_COLUMN, LIBNAME_COLUMN, read_library
+from ankyra.errors import ErrorCode, InputError, UsageError
+from ankyra.io.library import (
+    DEFAULT_ID_COLUMN,
+    DOCKING_COLUMN,
+    LIBNAME_COLUMN,
+    Library,
+    read_library,
+)
 from ankyra.logging_setup import get_logger
 
 log = get_logger("al.library")
@@ -99,7 +107,7 @@ def _assign_by_row_order(
 
 
 def load_main_library(
-    path: str | Path,
+    path: str | Path | Library,
     *,
     idcol: str = DEFAULT_ID_COLUMN,
     featurizer: Featurizer,
@@ -111,9 +119,9 @@ def load_main_library(
         rand: ``numpy.random.rand`` 相当。**行数ぶんを一度に呼ぶ。**
             1件ずつ呼ぶと乱数の消費の形が変わる（3.3.9-3 で固定している）。
     """
-    library = read_library(path, idcol=idcol)
+    library = path if isinstance(path, Library) else read_library(path, idcol=idcol)
     values = rand(len(library))
-    libname = Path(path).stem
+    libname = library.path.stem
     compounds = _assign_by_row_order(
         ids=library.ids,
         smiles=library.smiles,
@@ -124,18 +132,18 @@ def load_main_library(
     log.info(
         "化合物リストを読んだ: %d 件（%s）",
         len(compounds),
-        path,
+        library.path,
         extra={"n_compounds": len(compounds), "libname": libname},
     )
     return compounds
 
 
 def load_initial_library(
-    path: str | Path, *, idcol: str = DEFAULT_ID_COLUMN, featurizer: Featurizer
+    path: str | Path | Library, *, idcol: str = DEFAULT_ID_COLUMN, featurizer: Featurizer
 ) -> list[Compound]:
     """初期化合物リストを読む。3つの値すべてに ``-3.0`` を入れる（PLAN.md 3.3.1）。"""
-    library = read_library(path, idcol=idcol)
-    libname = Path(path).stem
+    library = path if isinstance(path, Library) else read_library(path, idcol=idcol)
+    libname = library.path.stem
     compounds = _assign_by_row_order(
         ids=library.ids,
         smiles=library.smiles,
@@ -152,23 +160,15 @@ def load_initial_library(
 
 
 def load_restart_library(
-    path: str | Path, *, idcol: str = DEFAULT_ID_COLUMN, featurizer: Featurizer
+    path: str | Path | Library, *, idcol: str = DEFAULT_ID_COLUMN, featurizer: Featurizer
 ) -> list[Compound]:
     """既にドッキング済みの化合物リストを読む（PLAN.md 3.3.1）。
 
     ``Docking`` 列の値を ``Docking`` / ``Predict`` / ``Confidence`` の3つに入れる。
     ``Libname`` 列があればその値、無ければ ``'Restart'``。
     """
-    library = read_library(path, idcol=idcol)
-    scores = library.optional_floats(DOCKING_COLUMN)
-    if scores is None:
-        from ankyra.errors import ErrorCode, InputError
-
-        raise InputError(
-            ErrorCode.INVALID_LIBRARY_CSV,
-            f"再開用リストに {DOCKING_COLUMN} 列が無い: {path}",
-            f"{DOCKING_COLUMN} 列に既に計算したスコアを入れること",
-        )
+    library = path if isinstance(path, Library) else read_library(path, idcol=idcol)
+    scores = restart_scores(library)
     compounds = _assign_by_row_order(
         ids=library.ids,
         smiles=library.smiles,
@@ -184,6 +184,17 @@ def load_restart_library(
     return compounds
 
 
+def restart_scores(library: Library) -> list[float]:
+    scores = library.optional_floats(DOCKING_COLUMN)
+    if scores is None:
+        raise InputError(
+            ErrorCode.INVALID_LIBRARY_CSV,
+            f"再開用リストに {DOCKING_COLUMN} 列が無い: {library.path}",
+            f"{DOCKING_COLUMN} 列に既に計算したスコアを入れること",
+        )
+    return scores
+
+
 def is_skip(value: str | None) -> bool:
     """``--restart-path`` が ``'Skip'`` かどうか（PLAN.md 3.2）。"""
     return value is None or value.strip() == SKIP_MARKER
@@ -192,12 +203,15 @@ def is_skip(value: str | None) -> bool:
 __all__ = [
     "SKIP_MARKER",
     "Featurizer",
+    "LibraryGroups",
     "check_id_collisions",
     "drop_unfeaturizable",
     "is_skip",
     "load_initial_library",
     "load_main_library",
     "load_restart_library",
+    "read_groups",
+    "restart_scores",
 ]
 
 
@@ -245,53 +259,63 @@ def drop_unfeaturizable(
     return kept, dropped
 
 
+@dataclass(frozen=True)
+class LibraryGroups:
+    """CSV の検査結果。初期値の割り当てまで主リストの全行・元の順序を保つ。"""
+
+    main: Library
+    initial: Library | None
+    restart: Library | None
+    restart_ids: set[str]
+    initial_ids: set[str]
+    n_targets: int
+
+    def mapping_ids(self, *, by_id: bool) -> list[str]:
+        """一覧は主 CSV の行順。ID 辞書では初期リストだけにある ID も指定できる。"""
+        ids = self.main.ids
+        if by_id and self.initial is not None:
+            ids.extend(self.initial.ids)
+        return ids
+
+
+def _count_unique_ids(rows: Iterable[tuple[str, str]]) -> int:
+    seen: dict[str, str] = {}
+    for cid, smiles in rows:
+        if seen.setdefault(cid, smiles) != smiles:
+            raise UsageError(
+                ErrorCode.INVALID_LIBRARY_CSV,
+                f"同じ ID が別の化合物を指している: {cid}（{seen[cid]} と {smiles}）",
+                "ID は計算結果を化合物に戻す鍵なので、リストをまたいで一意にすること",
+            )
+    return len(seen)
+
+
 def check_id_collisions(groups: list[tuple[str, list[Compound]]]) -> None:
-    """複数の化合物リストを横断して ID の衝突を調べる。
+    """読み込み済みのリスト間でも、同じ ID に異なる SMILES があれば拒否する。"""
+    _count_unique_ids((c["ID"], c["SMILES"]) for _, compounds in groups for c in compounds)
 
-    **各ファイル内の重複検査だけでは足りない。** ドッキングの結果は
-    ``{ID: スコア}`` の辞書で化合物に戻すので、主リストと初期リストに同じ ID の
-    別の化合物があると、**片方のスコアが両方の行に書かれる**（終了コード0のまま）。
 
-    同じ ID で **SMILES が違う**場合は別の化合物なので、計算を始める前に止める。
-    同じ ID で SMILES も同じ場合は、同じ化合物を二重に数えているだけなので
-    警告にとどめる（スコアは同じ値になるため結果は壊れない）。
+def read_groups(
+    libpath: str, initial_libpath: str | None, restart_path: str | None, *, idcol: str
+) -> LibraryGroups:
+    """3リストを検査し、同じ ID・SMILES は restart、initial、main の順に優先する。
 
-    Raises:
-        UsageError: 同じ ID が別の SMILES を指している場合。該当行を列挙する。
+    dry-run と本実行で同じ判定を使う。ここでは乱数も特徴量も扱わない。
     """
-    seen: dict[str, tuple[str, str]] = {}
-    conflicts: list[str] = []
-    duplicates: list[str] = []
-    for libname, compounds in groups:
-        for compound in compounds:
-            key = compound["ID"]
-            if key not in seen:
-                seen[key] = (compound["SMILES"], libname)
-                continue
-            previous_smiles, previous_lib = seen[key]
-            if previous_smiles == compound["SMILES"]:
-                duplicates.append(f"{key}（{previous_lib} と {libname}）")
-            else:
-                conflicts.append(
-                    f"{key}: {previous_lib} では {previous_smiles}、"
-                    f"{libname} では {compound['SMILES']}"
-                )
+    main = read_library(libpath, idcol=idcol)
+    initial = read_library(initial_libpath, idcol=idcol) if initial_libpath else None
+    restart = None if is_skip(restart_path) else read_library(str(restart_path), idcol=idcol)
+    if restart is None and initial is None:
+        return LibraryGroups(main, None, None, set(), set(), len(main))
 
-    if duplicates:
-        log.warning(
-            "同じ ID と同じ SMILES の行が %d 件ある: %s",
-            len(duplicates),
-            " / ".join(duplicates[:5]),
-            extra={"n_duplicates": len(duplicates)},
-        )
-    if conflicts:
-        from ankyra.errors import ErrorCode, UsageError
-
-        shown = " / ".join(conflicts[:10])
-        more = f"（ほか {len(conflicts) - 10} 件）" if len(conflicts) > 10 else ""
-        raise UsageError(
-            ErrorCode.INVALID_LIBRARY_CSV,
-            f"同じ ID が別の化合物を指している: {shown}{more}",
-            "ID は計算結果を化合物に戻す鍵なので、リストをまたいで一意にすること。"
-            "このまま計算すると片方のスコアが両方の行に書かれる",
-        )
+    n_unique = _count_unique_ids(
+        pair
+        for library in (restart, initial, main)
+        if library is not None
+        for pair in zip(library.ids, library.smiles, strict=True)
+    )
+    restart_ids = set(restart.ids) if restart is not None else set()
+    initial_ids = set(initial.ids) - restart_ids if initial is not None else set()
+    return LibraryGroups(
+        main, initial, restart, restart_ids, initial_ids, n_unique - len(restart_ids)
+    )

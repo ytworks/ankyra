@@ -270,7 +270,8 @@ def test_dry_run_reports_the_first_cycle_count(tmp_path: Path) -> None:
     )
     payload = json.loads(stdout)
     assert payload["n_initial_library"] == 3
-    assert payload["n_targets"] == 23
+    # 初期3件は主 CSV と重複しているので、初回枠にだけ含める。
+    assert payload["n_targets"] == 20
     assert payload["n_first_cycle"] == 8
 
 

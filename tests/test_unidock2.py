@@ -865,6 +865,102 @@ def test_batch_writes_local_device_config_once(
     assert writes == [tmp_path / "config.yaml"]
 
 
+@pytest.mark.parametrize(("command", "stop"), [("dock", False), ("al", False), ("dock", True)])
+def test_gpu_cli_to_yaml_and_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, stop: bool
+) -> None:
+    """外部コマンドだけを差し替え、CLI から GPU 選択・YAML・結果保存まで通す。"""
+    import io
+    import subprocess
+
+    from ankyra import cli, doctor
+    from ankyra.engines import commands, unidock2
+    from ankyra.io.atomic import atomic_copy
+    from ankyra.schemas import AlResult, DockResult
+
+    _fake_device_setup(monkeypatch)
+    monkeypatch.setattr(doctor, "collect_gpus", lambda: ([], None, None))
+    monkeypatch.setattr(cli, "_engine_versions", lambda _: {"unidock2": "0.6.3"})
+    files: list[Path] = []
+
+    def copy_pose(source: Path, destination: Path) -> None:
+        files.append(destination)
+        atomic_copy(source, destination)
+
+    monkeypatch.setattr(commands, "atomic_copy", copy_pose)
+    batches: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert kwargs["env"]["CUDA_VISIBLE_DEVICES"] == "5"
+        config = yaml.safe_load(Path(argv[-1]).read_text())
+        assert config["Hardware"]["gpu_device_id"] == 0
+        assert config["Advanced"]["exhaustiveness"] == 512
+        assert config["Advanced"]["num_pose"] == 4
+        batch = Path(config["Required"]["ligand_batch"]).read_text().splitlines()
+        batches.append(batch)
+        if stop:
+            return subprocess.CompletedProcess(argv, 1, "", "fake error")
+        Path(config["Preprocessing"]["output_docking_pose_sdf_file_name"]).write_text(
+            "".join(REAL_POSE_SDF.replace("/work/ligands/CMP-004.sdf", path) for path in batch)
+        )
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(unidock2, "run_gpu_command", run)
+    lib = tmp_path / "lib.csv"
+    lib.write_text("ID,SMILES\nA,CCO\nB,CCN\n")
+    receptor = tmp_path / "prepared.dms"
+    receptor.write_text("prepared")
+    out = tmp_path / "output"
+    args = [
+        command,
+        "--sf-name",
+        "unidock2",
+        "--gpus",
+        "5,",
+        "--num-modes",
+        "4",
+        "--vram-fraction",
+        "0.45",
+        "--max-batch-size",
+        "2",
+        "--libpath",
+        str(lib),
+        "--boxfile",
+        str(FIXTURES / "box.csv"),
+        "--pdb",
+        str(receptor),
+        "--resultpath",
+        str(out),
+        "--cache-dir",
+        str(tmp_path / "cache"),
+        "--is-dump",
+        "--json",
+    ]
+    if command == "al":
+        args.extend(["--max-iter", "1", "--sample-num", "2", "--seed", "42"])
+    if stop:
+        args.extend(["--batch-size", "1", "--max-failure-rate", "0.5"])
+    output = io.StringIO()
+    assert cli.main(args, stdout=output) == (3 if stop else 0)
+    data = json.loads(output.getvalue())
+    (DockResult if command == "dock" else AlResult).model_validate(data)
+    assert [len(batch) for batch in batches] == [1 if stop else 2]
+    assert data["engine_settings"]["initial_batch_sizes"] == {"5": 1 if stop else 2}
+    assert data["engine_settings"]["vram_fraction"] == 0.45
+    assert json.loads((out / "run_manifest.json").read_text())["gpus"] == [{"index": 5}]
+    progress = out / ("docking_progress.jsonl" if command == "al" else "progress.jsonl")
+    rows = progress.read_text().splitlines()
+    if stop:
+        assert data["failure_rate_exceeded"] and data["n_unprocessed"] == 1
+        assert len(rows) == data["n_failed"] == 1
+        return
+    assert len(rows) == data["n_docked"] == 2
+    assert len(files) == 1 and files[0].exists()
+    assert all(str(files[0]) in row for row in rows)
+    keys = json.loads((tmp_path / "cache" / "batch_tuning.json").read_text())
+    assert list(keys) == ["B|49152|balance|small|0.6.3"]
+
+
 def test_python_api_cannot_override_parent_device_mask(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -878,3 +974,31 @@ def test_python_api_cannot_override_parent_device_mask(
     )
     with pytest.raises(EnvironmentNotReady, match="GPU"):
         engine.dock(request)
+
+
+def test_pose_names_preserve_id_boundaries(tmp_path: Path) -> None:
+    """同じワーカが区切り文字を含む ID のバッチを続けて処理しても混ざらない。"""
+    from ankyra.engines.commands import PoseStore
+
+    def dock(batch: list[tuple[str, Path]], workdir: Path, gpu: int) -> list[DockOutcome]:
+        workdir.mkdir(exist_ok=True)
+        path = workdir / "unidock2_pose.sdf"
+        path.write_text("\n".join(cid for cid, _ in batch))
+        return [DockOutcome(cid, score=-1, pose_path=str(path)) for cid, _ in batch]
+
+    store = PoseStore(tmp_path / "saved")
+    saved: list[DockOutcome] = []
+    run_batches(
+        [(cid, Path("input")) for cid in ("X|Y", "Z", "X", "Y|Z")],
+        dock=dock,
+        gpus=[0],
+        workdir=tmp_path,
+        batch_size=2,
+        tuner=BatchTuner(max_batch_size=2, use_cache=False),
+        on_progress=lambda item: saved.append(store.keep(item)),
+    )
+    assert len(saved) == 4
+    assert len({item.pose_path for item in saved}) == 2
+    for item in saved:
+        assert item.pose_path is not None
+        assert item.compound_id in Path(item.pose_path).read_text().splitlines()

@@ -11,9 +11,11 @@ from typing import Any
 import pytest
 
 from ankyra import cli, doctor
+from ankyra.engines.base import DockOutcome
 from ankyra.engines.vina import parse_vina_output
+from ankyra.io.results import load_progress
 from ankyra.logging_setup import get_logger
-from ankyra.schemas import PrepLigandsResult
+from ankyra.schemas import DockResult, DryRunResult, PrepLigandsResult
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -22,6 +24,59 @@ def run(*args: str) -> tuple[int, dict[str, Any]]:
     output = io.StringIO()
     code = cli.main([*args, "--json"], stdout=output)
     return code, json.loads(output.getvalue() or "{}")
+
+
+def dock_args(tmp_path: Path, rows: str = "A,CCO\nB,CCC\nC,CCN\n") -> list[str]:
+    library = tmp_path / "lib.csv"
+    library.write_text("ID,SMILES\n" + rows)
+    receptor = tmp_path / "test.pdbqt"
+    receptor.write_text("fake receptor")
+    return [
+        "dock",
+        "--pdb",
+        str(receptor),
+        "--libpath",
+        str(library),
+        "--boxfile",
+        str(FIXTURES / "box.csv"),
+        "--resultpath",
+        str(tmp_path / "out"),
+        "--workers",
+        "1",
+    ]
+
+
+@pytest.mark.parametrize("command", ["dock", "al"])
+def test_resolved_dry_run(tmp_path: Path, command: str) -> None:
+    args = dock_args(tmp_path)
+    args[0] = command
+    code, data = run(*args, "--dry-run", "--num-modes", "3")
+    assert code == 0
+    plan = DryRunResult.model_validate(data)
+    argv = plan.planned_commands[0]
+    assert argv[argv.index("--num_modes") + 1] == "3"
+    assert plan.settings["exhaustiveness"] == 8
+    code, data = run(
+        *args,
+        "--dry-run",
+        "--sf-name",
+        "unidock",
+        "--gpus",
+        "0,1",
+        "--batch-size",
+        "8",
+        "--vram-fraction",
+        "0.7",
+    )
+    assert code == 0
+    plan = DryRunResult.model_validate(data)
+    assert plan.settings["exhaustiveness"] == 512
+    assert plan.settings["num_modes"] == 10
+    assert plan.settings["vram_fraction"] == 0.7
+    assert plan.settings["gpus"] == "0,1"
+    assert plan.settings["batch_size"] == 8
+    assert plan.planned_commands[0][:2] == ["unidock2", "docking"]
+    assert not (tmp_path / "out").exists()
 
 
 def test_config_log_and_types(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -45,6 +100,41 @@ def test_config_log_and_types(tmp_path: Path, capsys: pytest.CaptureFixture[str]
         for key, value in (("idcol", True), ("pdb", 123)):
             config.write_text(json.dumps({**settings, key: value}))
             assert run(command, "--dry-run", "--config", str(config))[0] == 2
+
+
+def test_dock_stops_and_resumes_only_unfinished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ankyra.engines import vina
+
+    args = dock_args(tmp_path)
+    called: list[str] = []
+
+    def fake(compound_id: str, *a: Any, **kw: Any) -> DockOutcome:
+        called.append(compound_id)
+        return (
+            DockOutcome(compound_id, error="failed")
+            if compound_id == "A"
+            else DockOutcome(compound_id, -1.0)
+        )
+
+    monkeypatch.setattr(vina, "vina_binary", lambda: "vina")
+    monkeypatch.setattr(vina, "dock_one", fake)
+    code, data = run(*args, "--max-failure-rate", "0.5")
+    assert code == 3
+    assert called == ["A"]
+    DockResult.model_validate(data)
+    assert data["failure_rate_exceeded"] and data["n_unprocessed"] == 2
+    assert list(load_progress(data["output"]["progress"])) == ["A"]
+    code, data = run(*args, "--max-failure-rate", "0.5", "--resume")
+    assert code == 3 and data["n_resumed"] == 1 and data["n_failed"] == 1
+    assert not data["failure_rate_exceeded"] and data["n_unprocessed"] == 0
+    assert called == ["A", "B", "C"]
+    assert run(*args, "--resume", "--is-dump")[0] == 2
+    assert run(*args, "--resume", "--min-core-atoms", "7")[0] == 2
+    assert run(*args, "--seed", "3")[0] == 3
+    assert run(*args, "--seed", "3", "--resume")[1]["n_resumed"] == 3
+    assert called == ["A", "B", "C"] * 2
 
 
 @pytest.mark.parametrize("fmt", ["pdbqt", "sdf"])
@@ -72,6 +162,12 @@ def test_prep_stops_only_above_limit(tmp_path: Path, fmt: str, limit: str, left:
         assert Path(data["output"]["sdf"]).read_text().count("$$$$") == 3 - left
 
 
+def test_reject_bad_rate_or_seed(tmp_path: Path) -> None:
+    for value in ("-0.1", "1.2", "nan", "inf"):
+        assert run(*dock_args(tmp_path), "--dry-run", "--max-failure-rate", value)[0] == 2
+    assert run(*dock_args(tmp_path), "--dry-run", "--seed", "-1")[0] == 2
+
+
 def test_vina_result_labels_belong_to_current_model() -> None:
     poses = parse_vina_output(
         "MODEL 1\nREMARK VINA RESULT: -1.25e+1 +0 0.0\nREMARK INTRA: +1e-5\nENDMDL\nMODEL 2\nREMARK INTRA: -5\n"
@@ -95,6 +191,68 @@ def test_doctor_mask_and_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert data["gpus"][0]["index"] == 1
 
 
+@pytest.mark.parametrize("command", ["dock", "al"])
+def test_gpu_config_and_validation_without_devices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    from ankyra.parallel import gpu
+
+    monkeypatch.setattr(gpu, "discover_gpus", lambda: pytest.fail("dry-run tried to find GPUs"))
+    args = dock_args(tmp_path)
+    args[0] = command
+    config = tmp_path / "gpu.yaml"
+    config.write_text("gpus: 2\nbatch_size: 8\n")
+    args += ["--dry-run", "--config", str(config), "--sf-name", "unidock2"]
+    code, data = run(*args)
+    assert code == 0
+    assert data["settings"]["gpus"] == "2"
+    assert data["settings"]["batch_size"] == 8
+    assert data["estimated_seconds"] is not None
+    for spec in ("0,0", "broken,0", "-1", ","):
+        assert run(*args, "--gpus", spec)[0] == 2
+    assert not (tmp_path / "out").exists()
+
+
+def test_rate_limit_schedules_one_batch_per_selected_gpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ankyra.engines import unidock2
+    from ankyra.parallel import gpu
+
+    args = dock_args(tmp_path, "".join(f"ID{i},CCO\n" for i in range(8)))
+    receptor = tmp_path / "test.dms"
+    receptor.write_bytes(b"dms")
+    args[args.index("--pdb") + 1] = str(receptor)
+    devices = [gpu.GpuInfo(i, "Test", 96 * 1024) for i in range(4)]
+    monkeypatch.setattr(gpu, "discover_gpus", lambda: devices)
+    monkeypatch.setattr(unidock2, "unidock2_binary", lambda: "fake-unidock2")
+    monkeypatch.setattr(unidock2, "_engine_version", lambda _: "0.6.3")
+    monkeypatch.setattr(cli, "_engine_versions", lambda _: {})
+    monkeypatch.setattr(doctor, "collect_gpus", lambda: ([], None, None, None))
+
+    def fail(batch: list[tuple[str, Path]], **kwargs: Any) -> list[DockOutcome]:
+        return [DockOutcome(cid, error="failed") for cid, _ in batch]
+
+    monkeypatch.setattr(unidock2, "dock_batch", fail)
+    code, data = run(
+        *args,
+        "--engine",
+        "unidock2",
+        "--gpus",
+        "all",
+        "--batch-size",
+        "1",
+        "--max-failure-rate",
+        "0",
+        "--no-cache",
+    )
+    assert code == 3
+    assert data["engine_settings"]["gpus"] == [0, 1, 2, 3]
+    assert data["failure_rate_exceeded"]
+    assert data["n_failed"] == data["n_unprocessed"] == 4
+    assert len(load_progress(data["output"]["progress"])) == 4
+
+
 def test_doctor_requires_converter_and_optuna_lightgbm(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(shutil, "which", lambda _: None)
     monkeypatch.setattr(doctor, "_package_version", lambda _: "test")
@@ -112,3 +270,19 @@ def test_doctor_requires_converter_and_optuna_lightgbm(monkeypatch: pytest.Monke
     assert not report.capabilities["vina"]
     packages = {check.name: check for check in doctor.check_python_packages()}
     assert packages["optuna-integration"].status == "error"
+
+
+def test_dock_refuses_legacy_progress_without_modifying_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = dock_args(tmp_path)
+    path = tmp_path / "out" / "progress.jsonl"
+    path.parent.mkdir()
+    legacy = b'{"id":"A","score":-1,"input":{"compound":"old","settings":"old"}}\n'
+    path.write_bytes(legacy)
+    code, data = run(*args, "--resume")
+    assert code == 2 and data == {}
+    error = json.loads(capsys.readouterr().err.splitlines()[-1])
+    assert error["code"] == "resume_config_mismatch"
+    assert "以前の版" in error["hint"] and "--resultpath" in error["hint"]
+    assert path.read_bytes() == legacy

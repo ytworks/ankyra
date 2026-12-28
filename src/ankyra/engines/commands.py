@@ -5,24 +5,23 @@
 
 1. エンジン名を正規化し、ボックスを解決する
 2. 受容体を、そのエンジンが受け取る形式にする（キャッシュを使う）
-3. 化合物リストを読み、エラー化合物を除き、入力ファイルを書く
-4. ``--resume`` なら、既に終わった化合物を飛ばす
+3. ``--resume`` なら、既に終わった化合物を照合し、前処理の対象から外す
+4. 残りの化合物からエラー化合物を除き、入力ファイルを書く
 5. エンジンを呼ぶ（結果は入力順に戻る）
 6. 化合物1件ごとの状態を追記し、結果 CSV を原子的に書く
 """
 
 from __future__ import annotations
 
-import shutil
 import tempfile
-from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final
 
-from ankyra.config import EngineName, normalize_engine
-from ankyra.engines.base import DockOutcome, DockRequest, summarize
-from ankyra.errors import ErrorCode, ExitCode, UsageError
+from ankyra.config import EngineName, normalize_engine, validate_seed
+from ankyra.engines.base import DockingEngine, DockOutcome, DockRequest, summarize
+from ankyra.errors import ErrorCode, ExitCode, InputError, UsageError
+from ankyra.io.atomic import atomic_copy
 from ankyra.io.box import Box, resolve_box
 from ankyra.io.library import DEFAULT_ID_COLUMN, read_library
 from ankyra.io.results import (
@@ -31,15 +30,23 @@ from ankyra.io.results import (
     ProgressStamp,
     append_progress,
     load_progress,
+    reset_progress,
     settings_fingerprint,
-    split_remaining,
     write_dock_results,
 )
 from ankyra.logging_setup import get_logger
+from ankyra.parallel.gpu import (
+    DEFAULT_INITIAL_BATCH,
+    DEFAULT_MAX_BATCH,
+    DEFAULT_VRAM_FRACTION,
+    parse_gpu_spec,
+)
 from ankyra.prep.cache import PrepCache, file_sha256
-from ankyra.prep.commands import CommandResult
+from ankyra.prep.commands import CommandResult, FailureLimit
 from ankyra.prep.ligand import (
-    remove_error_compounds,
+    DroppedCompound,
+    PreparedLigand,
+    prepare_one,
     write_pdbqt_files,
     write_sdf_files,
 )
@@ -56,6 +63,22 @@ PRIVATE_WORK_DIRNAME: Final = ".ankyra-work"
 
 #: エンジンごとに要る配位子の形式。
 LIGAND_FORMAT: dict[str, str] = {"vina": "pdbqt", "unidock2": "sdf"}
+
+
+def merge_engine_settings(settings_sink: dict[str, Any], settings: dict[str, Any]) -> None:
+    """使用 GPU は全呼び出しの和集合、初期バッチは各 GPU の最初の実績にする。"""
+    if "workers" in settings:
+        settings["workers"] = max(settings_sink.get("workers", 0), settings["workers"])
+    if "gpus" in settings:
+        settings["gpus"] = list(dict.fromkeys([*settings_sink.get("gpus", []), *settings["gpus"]]))
+        if "initial_batch_sizes" in settings:
+            settings["initial_batch_sizes"] = {
+                **settings["initial_batch_sizes"],
+                **settings_sink.get("initial_batch_sizes", {}),
+            }
+        if "initial_batch_size" in settings_sink:
+            settings["initial_batch_size"] = settings_sink["initial_batch_size"]
+    settings_sink.update(settings)
 
 
 def run_dock(
@@ -84,17 +107,64 @@ def run_dock(
     gpus: str | None = None,
     batch_size: int | None = None,
     max_batch_size: int | None = None,
+    vram_fraction: float | None = None,
     dry_run: bool = False,
 ) -> CommandResult:
     """ドッキングを1回走らせる。"""
-    engine_name: EngineName = normalize_engine(engine)
+    from ankyra.prep.template import (
+        REASON_NO_COMMON_CORE,
+        default_min_core_atoms,
+        filter_by_common_core,
+        load_core_atom_mapping,
+        load_reference,
+        resolve_core_atom_mapping,
+    )
+
+    engine_name = normalize_engine(engine)
+    options = resolve_engine_options(
+        engine_name,
+        exhaustiveness=exhaustiveness,
+        num_modes=num_modes,
+        workers=workers,
+        cpu_per_worker=cpu_per_worker,
+        seed=seed,
+        gpus=gpus,
+        batch_size=batch_size,
+        max_batch_size=max_batch_size,
+        vram_fraction=vram_fraction,
+    )
+    limit = FailureLimit(max_failure_rate)
     box = resolve_box(center=center, size=size, boxfile=boxfile)
-
     check_template_engine(engine_name, template_sdf=template_sdf)
-
-    outdir = Path(resultpath)
     library = read_library(libpath, idcol=idcol)
-
+    ids = library.ids
+    smiles_by_id = dict(zip(ids, library.smiles, strict=True))
+    reference = load_reference(template_sdf, box=box) if template_sdf is not None else None
+    if reference is not None and min_core_atoms is None:
+        min_core_atoms = default_min_core_atoms(reference)
+    mapping = (
+        resolve_core_atom_mapping(load_core_atom_mapping(core_atom_mapping), ids)
+        if core_atom_mapping is not None
+        else None
+    )
+    outdir = Path(resultpath)
+    settings = {
+        **options,
+        "engine": engine_name,
+        "libpath": str(libpath),
+        "idcol": idcol,
+        "seed": seed,
+        "dump_poses": dump_poses,
+        "template_sdf": str(template_sdf) if template_sdf is not None else None,
+        "core_atom_mapping": str(core_atom_mapping) if core_atom_mapping is not None else None,
+        "min_core_atoms": min_core_atoms,
+        "resultpath": str(outdir),
+        "resume": resume,
+        "cache_dir": str(cache_dir) if cache_dir is not None else None,
+        "use_cache": use_cache,
+        "max_failure_rate": max_failure_rate,
+        "box": box.to_dict(),
+    }
     if dry_run:
         return CommandResult(
             payload=_dry_run_payload(
@@ -102,217 +172,192 @@ def run_dock(
                 pdb=Path(pdb),
                 box=box,
                 n_targets=len(library),
-                settings={
-                    "engine": engine_name,
-                    "exhaustiveness": exhaustiveness,
-                    "num_modes": num_modes,
-                    "workers": workers,
-                    "cpu_per_worker": cpu_per_worker,
-                    "seed": seed,
-                    "dump_poses": dump_poses,
-                    "resultpath": str(outdir),
-                    "resume": resume,
-                },
+                settings=settings,
             ),
             exit_code=ExitCode.OK,
         )
 
-    # **入力の検証は、環境に依存する処理より前に行う。**
-    # 受容体の変換は外部エンジンを呼ぶので、参照化合物の不備より先に
-    # 「エンジンが無い」で落ちると、利用者に最も有用なエラーが隠れてしまう。
-    reference = None
-    if template_sdf is not None:
-        from ankyra.prep.template import load_reference
-
-        reference = load_reference(template_sdf, box=box)
-
-    outdir.mkdir(parents=True, exist_ok=True)
-    cache = PrepCache(cache_dir, kind="receptor") if use_cache else None
-    # `--no-cache` のときの中間受容体は**実行専用のディレクトリ**に置く。
-    # 入力の隣に置くと利用者のファイルと衝突し、出力先の直下に置くと
-    # `--resultpath` を省略したときにカレント（利用者のディレクトリ）の
-    # 既存ファイルを上書きしてしまう。名前に本ツールの印を付けて、
-    # 利用者のものと混ざらないようにする。
     receptor = prepare_receptor(
         pdb,
         fmt=RECEPTOR_FORMAT[engine_name],
-        cache=cache,
+        cache=PrepCache(cache_dir, kind="receptor") if use_cache else None,
         private_outdir=outdir / PRIVATE_WORK_DIRNAME,
     )
-
-    # 化合物の前処理。エラー化合物は理由つきで落とす（3.3.4）
-    compounds = list(zip(library.ids, library.smiles, strict=True))
-    prepared = remove_error_compounds(compounds, embed_seed=seed)
-    failures: list[dict[str, str]] = [item.to_dict() for item in prepared.dropped]
-
-    # 共通骨格の絞り込み（参照化合物は上で既に検証してある）
-    reference_info: dict[str, Any] | None = None
-    if reference is not None:
-        from ankyra.prep.template import (
-            default_min_core_atoms,
-            filter_by_common_core,
-            load_core_atom_mapping,
-        )
-
-        threshold = default_min_core_atoms(reference) if min_core_atoms is None else min_core_atoms
-        kept, dropped_by_core = filter_by_common_core(
-            reference, prepared.prepared, min_core_atoms=threshold
-        )
-        prepared = replace(prepared, prepared=kept)
-        failures.extend(item.to_dict() for item in dropped_by_core)
-        reference_info = {
-            **reference.to_dict(),
-            "min_core_atoms": threshold,
-            "n_dropped_by_core": len(dropped_by_core),
-        }
-        if core_atom_mapping is not None:
-            reference_info["n_core_atom_mapping"] = len(load_core_atom_mapping(core_atom_mapping))
-
-    # 再開: 既に終わった化合物を飛ばす。
-    # **ID だけで突き合わせない。** その結果がどの入力から出たのかを一緒に記録し、
-    # 合わなければ止める（同じ ID で中身を差し替えた場合、受容体やボックスや
-    # 探索の強さを変えた場合）。
     progress_path = outdir / PROGRESS_FILENAME
-    # 原子対応は化合物ごとに違い、**どの対応が当たったか**で結果が変わる。
-    # ファイルのハッシュだけでは、CSV の並びを変えて別の対応が当たった場合を
-    # 捕まえられない（ID も SMILES も同じままなので）
-    resolved_mapping: dict[str, Any] = {}
-    if core_atom_mapping is not None:
-        from ankyra.prep.template import load_core_atom_mapping, resolve_core_atom_mapping
-
-        resolved_mapping = resolve_core_atom_mapping(
-            load_core_atom_mapping(core_atom_mapping), list(library.ids)
-        )
-
     stamp = ProgressStamp(
-        smiles_by_id=dict(zip(library.ids, library.smiles, strict=True)),
-        extra_by_id={compound_id: resolved_mapping.get(compound_id) for compound_id in library.ids},
+        smiles_by_id=smiles_by_id,
+        extra_by_id=mapping or {},
         settings=settings_fingerprint(
             {
-                "engine": engine_name,
-                # 受容体はパスではなく**内容**で見る。同じパスの別構造を捕まえる
+                **{
+                    key: settings.get(key)
+                    for key in (
+                        "engine",
+                        "box",
+                        "exhaustiveness",
+                        "num_modes",
+                        "cpu_per_worker",
+                        "seed",
+                        "dump_poses",
+                        "min_core_atoms",
+                    )
+                },
                 "receptor": file_sha256(receptor.path),
                 "receptor_format": receptor.format,
-                "center": list(box.center),
-                "size": list(box.size),
-                "exhaustiveness": exhaustiveness,
-                "num_modes": num_modes,
-                "cpu_per_worker": cpu_per_worker,
-                "seed": seed,
-                "template_sdf": (file_sha256(template_sdf) if template_sdf is not None else None),
-                "core_atom_mapping": (
-                    file_sha256(core_atom_mapping) if core_atom_mapping is not None else None
-                ),
+                "template_sdf": file_sha256(template_sdf) if template_sdf is not None else None,
+                "core_atom_mapping": file_sha256(core_atom_mapping)
+                if core_atom_mapping is not None
+                else None,
             }
         ),
     )
-    completed = load_progress(progress_path, stamp=stamp) if resume else {}
-    prepared_ids = [lig.id for lig in prepared.prepared]
-    remaining_ids, already_done = split_remaining(prepared_ids, completed)
-    if completed:
-        log.info(
-            "再開: %d 件は完了済みなので飛ばす（残り %d 件）",
-            len(already_done),
-            len(remaining_ids),
-            extra={"n_completed": len(already_done), "n_remaining": len(remaining_ids)},
-        )
+    if not resume:
+        reset_progress(progress_path)
+    results = load_progress(progress_path, stamp=stamp) if resume else {}
+    n_resumed = len(results)
+    store = PoseStore(outdir / "poses")
 
-    # 集合はループの**前で一度だけ**作る。内包表記の中に書くと化合物ごとに
-    # 作り直され、10万件なら約100億件の挿入をしてからドッキングに進む
-    remaining = set(remaining_ids)
-    to_dock = [lig for lig in prepared.prepared if lig.id in remaining]
-    outcomes: list[DockOutcome] = []
-    # 解決後のエンジン設定。実際にドッキングした場合だけ入る（再開で全件が
-    # 済んでいればエンジンを立てないので null）。
-    engine_settings: dict[str, Any] | None = None
-    if to_dock:
-        with tempfile.TemporaryDirectory(prefix="ankyra-dock-") as work:
-            workdir = Path(work)
-            ligand_files = _write_ligand_inputs(engine_name, to_dock, workdir)
-            failures.extend(ligand_files.failures)
-            request = DockRequest(
-                compounds=ligand_files.compounds,
-                receptor=receptor.path,
-                center=box.center,
-                size=box.size,
-                workdir=workdir,
-                dump_poses=dump_poses,
-                seed=seed,
-            )
-            engine_impl = _build_engine(
+    def record(outcome: DockOutcome) -> None:
+        if outcome.compound_id in results:
+            return
+        saved = store.keep(outcome) if dump_poses else outcome
+        append_progress(progress_path, [saved], stamp=stamp)
+        results[saved.compound_id] = saved
+        limit.record(saved.ok)
+
+    # 上限を使う場合は実行中の分に加えて少数の入力だけを準備する。
+    # 未投入の分は結果・履歴に含めず、次回 --resume に残す。
+    impl: DockingEngine | None = None
+    engine_settings: dict[str, Any] = {}
+    pending: list[tuple[str, Path]] = []
+    atom_counts: dict[str, int] = {}
+
+    def get_engine() -> DockingEngine:
+        nonlocal impl
+        if impl is None:
+            impl = _build_engine(
                 engine_name,
-                exhaustiveness=exhaustiveness,
-                num_modes=num_modes,
-                workers=workers,
-                cpu_per_worker=cpu_per_worker,
-                gpus=gpus,
-                batch_size=batch_size,
-                max_batch_size=max_batch_size,
+                **options,
                 template_sdf=template_sdf,
-                core_atom_mapping=core_atom_mapping,
-                # **元の化合物リストの ID**に結び付ける（前処理での除外より前）。
-                # 除外後の並びで結び付けると、落ちた化合物の分だけ位置がずれて
-                # 別の化合物に別の対応が当たる
-                compound_ids=list(library.ids),
+                resolved_mapping=mapping,
+                use_cache=use_cache,
+                cache_dir=cache_dir,
             )
+        return impl
 
-            # **1件（GPU ならバッチ）終わるたびに履歴へ書く。** 全件の完了を
-            # 待ってから書くと、終了直前に中断したときにそれまでの完了分が
-            # 次回の `--resume` で再計算される。追記だけなので壊れない。
-            def record(outcome: DockOutcome) -> None:
-                # **ポーズも完了時点で移す。** 履歴に一時ファイルのパスを書くと、
-                # 再開したときにその行が消えた場所を指す（終了0のまま）
-                if dump_poses:
-                    outcome = _keep_poses([outcome], outdir / "poses")[0]
-                append_progress(progress_path, [outcome], stamp=stamp)
+    def dispatch(workdir: Path) -> None:
+        if not pending or limit.exceeded:
+            return
+        engine_impl = get_engine()
+        request = DockRequest(
+            compounds=list(pending),
+            receptor=receptor.path,
+            center=box.center,
+            size=box.size,
+            workdir=workdir,
+            dump_poses=dump_poses,
+            seed=seed,
+            heavy_atoms_by_id=dict(atom_counts),
+            stop_requested=limit.stopped,
+        )
+        outcomes = engine_impl.dock(request, on_progress=record)
+        for outcome in outcomes:
+            record(outcome)
+        merge_engine_settings(engine_settings, engine_impl.describe())
+        pending.clear()
+        atom_counts.clear()
 
-            outcomes = engine_impl.dock(request, on_progress=record)
-            # dock() のあとに取る。GPU の番号やワーカ数は走ってから確定する
-            engine_settings = engine_impl.describe()
-            if dump_poses:
-                outcomes = _keep_poses(outcomes, outdir / "poses")
+    window = len(ids)
+    if limit.maximum < 1 and engine_name == "vina":
+        window = int(options["workers"])
+    elif limit.maximum < 1:
+        # 最初の処理可能な入力ができてから GPU 枚数を確定する。
+        window = 0
+    with tempfile.TemporaryDirectory(prefix="ankyra-dock-") as work:
+        workdir = Path(work)
+        for cid in ids:
+            if limit.exceeded:
+                break
+            if cid in results:
+                continue
+            ligand = prepare_one(cid, smiles_by_id[cid], embed_seed=seed)
+            if isinstance(ligand, DroppedCompound):
+                record(DockOutcome(cid, error=ligand.detail, failure_reason=ligand.reason))
+                continue
+            if reference is not None:
+                _, dropped = filter_by_common_core(
+                    reference, [ligand], min_core_atoms=min_core_atoms
+                )
+                if dropped:
+                    record(
+                        DockOutcome(cid, error=dropped[0].detail, failure_reason=dropped[0].reason)
+                    )
+                    continue
+            inputs = _write_ligand_inputs(engine_name, [ligand], workdir)
+            if inputs.failures:
+                failure = inputs.failures[0]
+                record(DockOutcome(cid, error=failure["detail"], failure_reason=failure["reason"]))
+                continue
+            pending.extend(inputs.compounds)
+            if engine_name == "unidock2":
+                atom_counts[cid] = ligand.heavy_atom_count
+            if window == 0:
+                from ankyra.engines.unidock2 import MultiGpuUniDock2Engine
 
-    # 入力順に並べ直して書く（完了済みと今回の結果を合わせる）
-    by_id = {o.compound_id: o for o in [*already_done, *outcomes]}
-    ordered = [by_id[cid] for cid in prepared_ids if cid in by_id]
-    smiles_by_id = dict(zip(library.ids, library.smiles, strict=True))
+                gpu_engine = get_engine()
+                n_gpus = (
+                    len(gpu_engine.gpus) if isinstance(gpu_engine, MultiGpuUniDock2Engine) else 1
+                )
+                window = n_gpus * min(
+                    batch_size or DEFAULT_INITIAL_BATCH, options["max_batch_size"]
+                )
+            if len(pending) >= window:
+                dispatch(workdir)
+        dispatch(workdir)
+
+    ordered = [results[cid] for cid in ids if cid in results]
     result_path = outdir / DOCK_RESULT_FILENAME
     write_dock_results(result_path, ordered, smiles_by_id=smiles_by_id)
-
-    engine_failures = [
-        {"id": o.compound_id, "reason": "engine_failed", "detail": o.error or ""}
+    failures = [
+        {
+            "id": o.compound_id,
+            "smiles": smiles_by_id[o.compound_id],
+            "reason": o.failure_reason or "engine_failed",
+            "detail": o.error or "",
+        }
         for o in ordered
         if not o.ok
     ]
-    failures.extend(engine_failures)
-
-    n_total = len(library)
-    n_failed = len(failures)
-    payload: dict[str, Any] = {
-        "engine": engine_name,
-        "engine_settings": engine_settings,
-        "reference": reference_info,
-        "receptor": receptor.to_dict(),
-        "box": box.to_dict(),
-        "n_input": n_total,
-        "n_docked": sum(1 for o in ordered if o.ok),
-        "n_failed": n_failed,
-        "n_resumed": len(already_done),
-        "summary": summarize(ordered),
-        "failed": failures,
-        "output": {"results_csv": str(result_path), "progress": str(progress_path)},
-    }
-    if n_failed == 0:
-        return CommandResult(payload=payload, exit_code=ExitCode.OK, output_dir=str(outdir))
-    rate = n_failed / n_total if n_total else 1.0
-    if rate > max_failure_rate:
-        log.error(
-            "失敗した割合 %.3f が上限 %.3f を超えた",
-            rate,
-            max_failure_rate,
-            extra={"failure_rate": rate, "max_failure_rate": max_failure_rate},
-        )
-    return CommandResult(payload=payload, exit_code=ExitCode.PARTIAL, output_dir=str(outdir))
+    reference_info = None
+    if reference is not None:
+        reference_info = {
+            **reference.to_dict(),
+            "min_core_atoms": min_core_atoms,
+            "n_dropped_by_core": sum(o.failure_reason == REASON_NO_COMMON_CORE for o in ordered),
+        }
+        if mapping is not None:
+            reference_info["n_core_atom_mapping"] = len(mapping)
+    return CommandResult(
+        payload={
+            "engine": engine_name,
+            "engine_settings": engine_settings or None,
+            "reference": reference_info,
+            "receptor": receptor.to_dict(),
+            "box": box.to_dict(),
+            "n_input": len(ids),
+            "n_docked": sum(o.ok for o in ordered),
+            "n_failed": len(failures),
+            "n_resumed": n_resumed,
+            "n_unprocessed": len(ids) - len(ordered),
+            "failure_rate_exceeded": limit.exceeded,
+            "summary": summarize(ordered),
+            "failed": failures,
+            "output": {"results_csv": str(result_path), "progress": str(progress_path)},
+        },
+        exit_code=ExitCode.PARTIAL if failures else ExitCode.OK,
+        output_dir=str(outdir),
+        resolved_settings=settings,
+    )
 
 
 class _LigandInputs:
@@ -324,7 +369,7 @@ class _LigandInputs:
 
 
 def _write_ligand_inputs(
-    engine_name: EngineName, ligands: list[Any], workdir: Path
+    engine_name: EngineName, ligands: list[PreparedLigand], workdir: Path
 ) -> _LigandInputs:
     """エンジンが受け取る形式で配位子を書く。"""
     if LIGAND_FORMAT[engine_name] == "sdf":
@@ -360,87 +405,129 @@ def check_template_engine(
         )
 
 
-def _build_engine(
+def resolve_engine_options(
     engine_name: EngineName,
     *,
-    exhaustiveness: int | None,
-    num_modes: int | None,
-    workers: int | None,
-    cpu_per_worker: int | None,
+    exhaustiveness: int | None = None,
+    num_modes: int | None = None,
+    workers: int | None = None,
+    cpu_per_worker: int | None = None,
     gpus: str | None = None,
     batch_size: int | None = None,
     max_batch_size: int | None = None,
-    template_sdf: str | Path | None = None,
-    core_atom_mapping: str | Path | None = None,
-    compound_ids: Sequence[str] | None = None,
-) -> Any:
-    """エンジンの実体を作る。
+    vram_fraction: float | None = None,
+    seed: int | None = None,
+) -> dict[str, Any]:
+    """エンジンを起動せず、CLI・API・履歴・実行予定の共通設定を決定する。"""
+    from ankyra.engines.unidock2 import UniDock2Settings
+    from ankyra.engines.vina import VinaSettings
+    from ankyra.parallel.cpu import default_workers
 
-    ``compound_ids`` は原子対応を化合物 ID に結び付けるために使う
-    （位置で持つとバッチ分割で別の化合物に当たる）。
-    """
+    validate_seed(seed)
+    for key, value in (
+        ("exhaustiveness", exhaustiveness),
+        ("num-modes", num_modes),
+        ("workers", workers),
+        ("cpu-per-worker", cpu_per_worker),
+        ("batch-size", batch_size),
+        ("max-batch-size", max_batch_size),
+    ):
+        if value is not None and value < 1:
+            raise UsageError(
+                ErrorCode.INVALID_ARGUMENT,
+                f"--{key} に {value} は使えない",
+                "1 以上の整数を指定すること",
+            )
+    if vram_fraction is not None and not 0 < vram_fraction <= 1:
+        raise UsageError(
+            ErrorCode.INVALID_ARGUMENT,
+            "--vram-fraction が範囲外である",
+            "0 より大きく 1 以下の割合を指定すること",
+        )
+    if engine_name == "vina":
+        cpu = VinaSettings()
+        return {
+            "exhaustiveness": exhaustiveness or cpu.exhaustiveness,
+            "num_modes": num_modes or cpu.num_modes,
+            "workers": workers or default_workers(),
+            "cpu_per_worker": cpu_per_worker or cpu.cpu_per_worker,
+        }
+    parse_gpu_spec(gpus)
+    gpu = UniDock2Settings()
+    return {
+        "exhaustiveness": exhaustiveness or gpu.exhaustiveness,
+        "num_modes": num_modes or gpu.num_pose,
+        "gpus": "all" if gpus is None else gpus,
+        "batch_size": batch_size,
+        "max_batch_size": max_batch_size or DEFAULT_MAX_BATCH,
+        "vram_fraction": vram_fraction or DEFAULT_VRAM_FRACTION,
+    }
+
+
+def _build_engine(
+    engine_name: EngineName,
+    *,
+    exhaustiveness: int,
+    num_modes: int,
+    workers: int | None = None,
+    cpu_per_worker: int = 1,
+    gpus: str | None = None,
+    batch_size: int | None = None,
+    max_batch_size: int = DEFAULT_MAX_BATCH,
+    vram_fraction: float = DEFAULT_VRAM_FRACTION,
+    template_sdf: str | Path | None = None,
+    resolved_mapping: dict[str, Any] | None = None,
+    cache_dir: str | Path | None = None,
+    use_cache: bool = True,
+) -> DockingEngine:
     if engine_name == "unidock2":
         from ankyra.engines.unidock2 import MultiGpuUniDock2Engine, UniDock2Settings
-        from ankyra.parallel.gpu import DEFAULT_MAX_BATCH, resolve_gpus
-        from ankyra.prep.template import load_core_atom_mapping, resolve_core_atom_mapping
+        from ankyra.parallel.gpu import resolve_gpus
 
-        settings = UniDock2Settings(
-            exhaustiveness=exhaustiveness if exhaustiveness is not None else 512,
-            num_pose=num_modes if num_modes is not None else 10,
-            template_docking=template_sdf is not None,
-            reference_sdf=str(template_sdf) if template_sdf is not None else None,
-            # **ID に結び付けてから渡す。** 位置で持つと、バッチを分けた時点で
-            # 別の化合物に別の対応が当たる
-            core_atom_mapping=(
-                resolve_core_atom_mapping(
-                    load_core_atom_mapping(core_atom_mapping), compound_ids or []
-                )
-                if core_atom_mapping is not None
-                else None
-            ),
-        )
         return MultiGpuUniDock2Engine(
-            settings=settings,
+            settings=UniDock2Settings(
+                exhaustiveness=exhaustiveness,
+                num_pose=num_modes,
+                template_docking=template_sdf is not None,
+                reference_sdf=str(template_sdf) if template_sdf is not None else None,
+                core_atom_mapping=resolved_mapping,
+            ),
             gpus=resolve_gpus(gpus),
             batch_size=batch_size,
-            max_batch_size=(max_batch_size if max_batch_size is not None else DEFAULT_MAX_BATCH),
+            max_batch_size=max_batch_size,
+            vram_fraction=vram_fraction,
+            cache_dir=cache_dir,
+            use_cache=use_cache,
         )
+    from ankyra.engines.vina import VinaEngine, VinaSettings
 
-    from ankyra.engines.vina import (
-        VINA_DEFAULT_EXHAUSTIVENESS,
-        VINA_DEFAULT_NUM_MODES,
-        VinaEngine,
-        VinaSettings,
-    )
-
-    settings_vina = VinaSettings(
-        exhaustiveness=(
-            exhaustiveness if exhaustiveness is not None else VINA_DEFAULT_EXHAUSTIVENESS
+    return VinaEngine(
+        settings=VinaSettings(
+            exhaustiveness=exhaustiveness, num_modes=num_modes, cpu_per_worker=cpu_per_worker
         ),
-        num_modes=num_modes if num_modes is not None else VINA_DEFAULT_NUM_MODES,
-        cpu_per_worker=cpu_per_worker if cpu_per_worker is not None else 1,
+        workers=workers,
     )
-    return VinaEngine(settings=settings_vina, workers=workers)
 
 
-def _keep_poses(outcomes: list[DockOutcome], posedir: Path) -> list[DockOutcome]:
-    """ポーズファイルを作業ディレクトリから出力先へ移す。"""
-    from dataclasses import replace
+@dataclass
+class PoseStore:
+    """バッチの共有SDFは1回だけ保存し、各履歴行に同じ最終パスを記録する。"""
 
-    posedir.mkdir(parents=True, exist_ok=True)
-    kept: list[DockOutcome] = []
-    for outcome in outcomes:
+    directory: Path
+    saved: dict[Path, Path] = field(default_factory=dict)
+
+    def keep(self, outcome: DockOutcome) -> DockOutcome:
         if outcome.pose_path is None:
-            kept.append(outcome)
-            continue
+            return outcome
         source = Path(outcome.pose_path)
-        if not source.is_file():
-            kept.append(replace(outcome, pose_path=None))
-            continue
-        target = posedir / source.name
-        shutil.copyfile(source, target)
-        kept.append(replace(outcome, pose_path=str(target)))
-    return kept
+        if source not in self.saved:
+            if not source.is_file():
+                return replace(outcome, pose_path=None)
+            self.directory.mkdir(parents=True, exist_ok=True)
+            target = self.directory / source.name
+            atomic_copy(source, target)
+            self.saved[source] = target
+        return replace(outcome, pose_path=str(self.saved[source]))
 
 
 def _dry_run_payload(
@@ -450,43 +537,68 @@ def _dry_run_payload(
     box: Box,
     n_targets: int,
     settings: dict[str, Any],
+    estimate_count: int | None = None,
 ) -> dict[str, Any]:
-    """``--dry-run`` の出力。実行予定の外部コマンドを1件分だけ例示する。"""
-    from ankyra.engines.vina import VINA_DEFAULT_EXHAUSTIVENESS, VinaSettings, build_command
+    """実行時と同じ設定でコマンド例を作る。GPU 未搭載の端末でも検査できる。"""
+    from ankyra.engines.vina import VinaSettings, build_command
 
-    planned: list[list[str]] = []
-    if engine_name == "unidock2":
-        # 設定は YAML 以外から渡せないので、実行予定のコマンドはこれだけになる
-        planned.append(["unidock2", "docking", "-cf", "<書き出す config.yaml>"])
-    elif engine_name == "vina":
-        planned.append(
-            build_command(
-                binary="vina",
-                receptor=Path("<受容体の PDBQT>"),
-                ligand=Path("<化合物の PDBQT>"),
-                out=Path("<出力の PDBQT>"),
-                center=box.center,
-                size=box.size,
-                settings=VinaSettings(
-                    exhaustiveness=settings.get("exhaustiveness") or VINA_DEFAULT_EXHAUSTIVENESS,
-                    cpu_per_worker=settings.get("cpu_per_worker") or 1,
-                ),
-                seed=settings.get("seed"),
-            )
+    if not pdb.is_file():
+        raise InputError(
+            ErrorCode.INPUT_NOT_FOUND,
+            f"受容体のファイルが無い: {pdb}",
+            "--pdb に実在するファイルを与えること",
         )
-    # 1化合物あたりの実測値（exhaustiveness 8、901原子の受容体、--cpu 1）
-    seconds_per_ligand = 15.0
-    workers = settings.get("workers")
-    if workers is None:
-        from ankyra.parallel.cpu import default_workers
-
-        workers = default_workers()
+    count = n_targets if estimate_count is None else estimate_count
+    seconds: float | None = None
+    if engine_name == "unidock2":
+        command = ["unidock2", "docking", "-cf", "<書き出す config.yaml>"]
+        spec = parse_gpu_spec(settings["gpus"])
+        gpu_count = len(spec) if isinstance(spec, list) else spec
+        # docs/engines.md §2.12。計測した条件だけを参考値として使う。
+        if (
+            gpu_count in (1, 2)
+            and settings["batch_size"] == 8
+            and settings["max_batch_size"] >= 8
+            and settings["exhaustiveness"] == 512
+            and settings["num_modes"] == 10
+            and not settings.get("template_sdf")
+        ):
+            seconds = round(count / 32 * (25.49 if gpu_count == 1 else 15.43), 1)
+    else:
+        vina = VinaSettings(
+            exhaustiveness=settings["exhaustiveness"],
+            num_modes=settings["num_modes"],
+            cpu_per_worker=settings["cpu_per_worker"],
+        )
+        command = build_command(
+            binary="vina",
+            receptor=Path("<受容体の PDBQT>"),
+            ligand=Path("<化合物の PDBQT>"),
+            out=Path("<出力の PDBQT>"),
+            center=box.center,
+            size=box.size,
+            settings=vina,
+            seed=settings.get("seed"),
+        )
+        seconds = round(
+            (count + settings["workers"] - 1)
+            // settings["workers"]
+            * 15.0
+            * vina.exhaustiveness
+            / 8,
+            1,
+        )
+    if count == 0:
+        seconds = 0.0
     return {
         "dry_run": True,
-        "settings": {**settings, "pdb": str(pdb), "box": box.to_dict(), "workers": workers},
-        "planned_commands": planned,
+        "settings": {**settings, "engine": engine_name, "pdb": str(pdb), "box": box.to_dict()},
+        "planned_commands": [command] if count else [],
         "n_targets": n_targets,
-        "estimated_seconds": round(n_targets / max(1, workers) * seconds_per_ligand, 1),
+        "estimated_seconds": seconds,
+        "estimate_reason": "このGPU構成と投入条件の実測値がない"
+        if seconds is None
+        else "ドッキング部分の実測値から概算",
     }
 
 

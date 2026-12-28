@@ -60,7 +60,7 @@ AL_ARGUMENTS: Final[tuple[ALArgument, ...]] = (
         None,
         "既にドッキング済みの化合物リストCSV（'Skip' で無効）",
     ),
-    ALArgument("n-repeat", "int", None, "ドッキングの反復回数"),
+    ALArgument("n-repeat", "int", None, "探索の強さ（既定は Vina 8、Uni-Dock2 512）"),
     ALArgument("sample-num", "int", None, "1サイクルあたりのドッキング化合物数"),
     ALArgument("max-iter", "int", None, "最大サイクル数"),
     ALArgument("eps", "float", None, "（廃止済み。受け付けるが無視する）", ignored=True),
@@ -79,7 +79,6 @@ AL_ARGUMENTS: Final[tuple[ALArgument, ...]] = (
 #: argparse 側の既定は ``None`` に保ち、「指定されていない」と区別できるようにする。
 AL_DEFAULTS: Final[dict[str, Any]] = {
     "restart_path": "Skip",
-    "n_repeat": 8,  # Vina の既定の exhaustiveness に対応させる（docs/cli.md）
     "sample_num": 100,
     "max_iter": 10,
     "max_score_cutoff": 0.0,

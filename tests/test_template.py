@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
 
 import pytest
@@ -325,7 +324,6 @@ def test_template_sdf_is_validated_before_running(tmp_path: Path) -> None:
     assert out.getvalue() == ""
 
 
-@pytest.mark.skipif(shutil.which("unidock2") is None, reason="unidock2 が無い")
 def test_dry_run_reports_template_docking(tmp_path: Path) -> None:
     import io
 
@@ -334,7 +332,7 @@ def test_dry_run_reports_template_docking(tmp_path: Path) -> None:
     library = tmp_path / "lib.csv"
     library.write_text("ID,SMILES\nA,CCO\n", encoding="utf-8")
     out = io.StringIO()
-    main(
+    code = main(
         [
             "dock",
             "--engine",
@@ -352,5 +350,8 @@ def test_dry_run_reports_template_docking(tmp_path: Path) -> None:
         ],
         stdout=out,
     )
+    assert code == 0
     payload = json.loads(out.getvalue())
+    assert payload["settings"]["template_sdf"] == str(REFERENCE)
+    assert payload["settings"]["min_core_atoms"] == 8
     assert payload["planned_commands"][0][:2] == ["unidock2", "docking"]

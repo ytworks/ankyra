@@ -360,56 +360,55 @@ def test_second_cycle_uses_only_sample_num(tmp_path: Path) -> None:
 def test_docking_results_persist_per_compound(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """**サイクルの途中で中断しても、完了したドッキングを捨てない。**
+    """1サイクル目の途中で中断し、完了分の前処理と計算を再実行しない。"""
+    from ankyra.engines import vina
+    from ankyra.engines.base import DockOutcome
+    from ankyra.prep import ligand
+    from ankyra.schemas import AlResult
 
-    以前は1サイクル分のドッキングを一時ディレクトリにしか置かなかったので、
-    学習中に中断するとそのサイクルの全件をやり直していた。
-    いまは化合物1件ごとに履歴へ書き、やり直すときは履歴から返す。
-
-    ここでは「2回目でエンジンを呼ばずに結果が揃うこと」で確かめる
-    （2回目のドッキング関数を呼ばれたら失敗する形にする）。
-    """
-    monkeypatch.chdir(tmp_path)
-    library = write_library(
-        tmp_path / "lib.csv", [("A", "CCO"), ("B", "CCC"), ("C", "CCN"), ("D", "CCCO")]
-    )
+    library = write_library(tmp_path / "lib.csv", [("A", "CCO"), ("B", "CCC"), ("C", "CCN")])
     outdir = tmp_path / "out"
+    argv = al_argv(library, outdir, sample_num="2", max_iter="1", workers="1")
+    argv[argv.index("--pdb") + 1] = str(FIXTURES / "receptor.prepared.pdbqt")
+    calls: list[str] = []
+    prepared: list[str] = []
+    prepare = ligand.prepare_one
 
-    import ankyra.al.commands as commands
+    def counted(cid: str, *args: Any, **kwargs: Any) -> Any:
+        prepared.append(cid)
+        return prepare(cid, *args, **kwargs)
 
-    calls: list[int] = []
-    real_builder = commands.build_dock_function
+    def interrupted(cid: str, *args: Any, **kwargs: Any) -> DockOutcome:
+        calls.append(cid)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return DockOutcome(cid, -2.5)
 
-    def counting_builder(**kwargs: Any) -> Any:
-        inner = real_builder(**kwargs)
-
-        def dock(compounds: Any) -> dict[str, float]:
-            calls.append(len(compounds))
-            scores: dict[str, float] = inner(compounds)
-            return scores
-
-        return dock
-
-    monkeypatch.setattr(commands, "build_dock_function", counting_builder)
-
-    argv = al_argv(library, outdir, sample_num="2", max_iter="1", n_repeat="1", seed="5")
+    monkeypatch.setattr(ligand, "prepare_one", counted)
+    monkeypatch.setattr(vina, "vina_binary", lambda: "vina")
+    monkeypatch.setattr(vina, "dock_one", interrupted)
     code, _ = run(argv)
-    assert code in (ExitCode.OK, ExitCode.PARTIAL)
-    assert calls == [2], f"1回目に2件計算していない: {calls}"
+    assert code == ExitCode.FAILURE
+    assert prepared == calls
     progress = outdir / "docking_progress.jsonl"
-    assert progress.is_file(), "ドッキングの履歴が残っていない"
-    first_lines = progress.read_text(encoding="utf-8").count("\n")
-    assert first_lines == 2
+    assert len(progress.read_text().splitlines()) == 1
+    assert json.loads((outdir / "al_state.json").read_text())["cycle"] == 0
+    code, stdout = run([*argv, "--resume"])
+    assert code == ExitCode.OK
+    result = AlResult.model_validate_json(stdout)
+    assert result.resumed_from_cycle == 0 and result.n_scored == 2
+    assert len(progress.read_text().splitlines()) == 2
+    assert len(calls) == 3 and calls[0] != calls[1] and calls[1] == calls[2]
+    assert prepared == calls
 
-    # 状態ファイルを消すと、そのサイクルを丸ごとやり直す。
-    # ドッキングは履歴から返るので、エンジンは呼ばれても0件になる
-    (outdir / "al_state.json").unlink()
-    calls.clear()
-    code, _ = run(argv)
-    assert code in (ExitCode.OK, ExitCode.PARTIAL)
-    assert progress.read_text(encoding="utf-8").count("\n") == first_lines, (
-        "履歴に行が増えている（再計算している）"
-    )
+    # 新規実行は同じ設定でも履歴を使わない。設定を変えた実行でも旧行を残さない。
+    for extra in ([], ["--seed", "2"]):
+        before = len(calls)
+        assert run([*argv, *extra])[0] == ExitCode.OK
+        assert len(calls) == before + 2
+        assert len(progress.read_text().splitlines()) == 2
+        assert run([*argv, *extra, "--resume"])[0] == ExitCode.OK
+        assert len(calls) == before + 2
 
 
 def test_docking_history_is_refused_when_the_receptor_changed(
@@ -573,3 +572,291 @@ def test_engine_is_not_started_when_every_compound_is_dropped(
     assert payload["engine_settings"] is None, (
         f"エンジンを使っていないのに設定が入っている: {payload['engine_settings']}"
     )
+
+
+def test_resume_rejects_absent_or_incompatible_state(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lib = write_library(tmp_path / "lib.csv", [("A", "[Zn+2]")])
+    out = tmp_path / "out"
+    argv = al_argv(lib, out, max_iter="1")
+    argv[argv.index("--pdb") + 1] = str(FIXTURES / "receptor.prepared.pdbqt")
+
+    def refused(code: str, *extra: str) -> None:
+        capsys.readouterr()
+        assert run([*argv, "--resume", *extra])[0] == ExitCode.USAGE
+        assert json.loads(capsys.readouterr().err.splitlines()[-1])["code"] == code
+
+    refused("resume_state_missing")
+    assert not out.exists()
+    assert run(argv)[0] == ExitCode.PARTIAL
+    state_path = out / "al_state.json"
+    original = state_path.read_bytes()
+    for args in (
+        ["--is-dump"],
+        ["--min-core-atoms", "8"],
+        ["--num-modes", "2"],
+        ["--n-repeat", "7"],
+    ):
+        refused("resume_config_mismatch", *args)
+        assert state_path.read_bytes() == original
+    state_path.write_text('{"format":1}')
+    refused("resume_config_mismatch")
+    state_path.unlink()
+    refused("resume_state_missing")
+
+
+def test_dry_run_skips_features_and_rng_and_checks_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ankyra.al import commands, rng
+    from ankyra.al.library import Featurizer
+
+    lib = write_library(tmp_path / "lib.csv", [("A", "CCO")])
+    out = tmp_path / "out"
+    argv = [*al_argv(lib, out, seed="32"), "--dry-run"]
+    before = rng.state_fingerprint()
+    monkeypatch.setattr(Featurizer, "__call__", lambda *a: pytest.fail("dry-runでFPを計算"))
+    monkeypatch.setattr(
+        commands, "build_dock_function", lambda **kw: pytest.fail("dry-runでエンジンを作成")
+    )
+    code, stdout = run(argv)
+    assert code == ExitCode.OK
+    assert json.loads(stdout)["n_first_cycle"] == 1
+    code, stdout = run([*argv, "--sf-name", "unidock2", "--n-repeat", "16"])
+    assert code == 0
+    plan = json.loads(stdout)
+    assert plan["settings"]["exhaustiveness"] == plan["settings"]["n_repeat"] == 16
+    assert plan["estimated_seconds"] is None
+    assert rng.state_fingerprint() == before and not out.exists()
+    no_box = argv.copy()
+    index = no_box.index("--boxfile")
+    del no_box[index : index + 2]
+    assert run(no_box)[0] == ExitCode.USAGE
+    assert (
+        run([*argv, "--sf-name", "unidock2", "--template-sdf", str(tmp_path / "missing.sdf")])[0]
+        == ExitCode.USAGE
+    )
+    assert not out.exists()
+
+
+def test_initial_restart_deduplication_and_conversion_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ankyra.engines import vina
+    from ankyra.engines.base import DockOutcome
+    from ankyra.prep import ligand
+    from ankyra.schemas import AlResult
+
+    lib = write_library(tmp_path / "lib.csv", [("A", "CCO"), ("B", "CCC"), ("C", "CCN")])
+    initial = write_library(tmp_path / "initial.csv", [("A", "CCO"), ("B", "CCC")])
+    restart = tmp_path / "restart.csv"
+    restart.write_text("ID,SMILES,Docking\nA,CCO,-1.2\n")
+    out = tmp_path / "out"
+    argv = al_argv(
+        lib,
+        out,
+        sample_num="1",
+        max_iter="1",
+        initial_libpath=str(initial),
+        restart_path=str(restart),
+        workers="1",
+        seed="15",
+    )
+    argv[argv.index("--pdb") + 1] = str(FIXTURES / "receptor.prepared.pdbqt")
+    prepared: list[str] = []
+    calls: list[str] = []
+    prepare = ligand.prepare_one
+
+    def counted(cid: str, *args: Any, **kwargs: Any) -> Any:
+        prepared.append(cid)
+        return prepare(cid, *args, **kwargs)
+
+    def convert(item: ligand.PreparedLigand) -> str:
+        if item.id == "C":
+            raise ValueError("test conversion")
+        return "fake"
+
+    def dock(cid: str, *args: Any, **kwargs: Any) -> DockOutcome:
+        calls.append(cid)
+        return DockOutcome(cid, -2.0)
+
+    monkeypatch.setattr(ligand, "prepare_one", counted)
+    monkeypatch.setattr(ligand, "to_pdbqt", convert)
+    monkeypatch.setattr(vina, "vina_binary", lambda: "vina")
+    monkeypatch.setattr(vina, "dock_one", dock)
+    code, stdout = run([*argv, "--dry-run"])
+    assert code == 0 and json.loads(stdout)["n_targets"] == 2
+    for extra in ([], ["--resume"]):
+        code, stdout = run([*argv, *extra])
+        assert code == ExitCode.PARTIAL
+        result = AlResult.model_validate(json.loads(stdout))
+        assert result.n_restart == result.n_initial_library == result.n_failed == 1
+        assert result.n_scored == 2 and result.n_docked == 3
+        assert result.failed[0].id == "C" and result.failed[0].reason == "pdbqt_failed"
+        with (out / "docked_library_iter_1.csv").open() as handle:
+            assert [r["ID"] for r in csv.DictReader(handle)] == ["A", "B", "C"]
+    assert calls == ["B"]
+    assert sorted(prepared) == ["B", "C"]
+    from ankyra.al import rng
+
+    rng.seed(111)
+    before = rng.state_fingerprint()
+    mtimes = {p: p.stat().st_mtime_ns for p in out.iterdir()}
+    code, stdout = run([*argv, "--resume", "--dry-run"])
+    assert code == 0 and json.loads(stdout)["n_targets"] == 0
+    assert json.loads(stdout)["planned_commands"] == []
+    assert rng.state_fingerprint() == before
+    assert mtimes == {p: p.stat().st_mtime_ns for p in out.iterdir()}
+
+
+def test_gpu_options_and_mapping_follow_id_across_cycles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ankyra import doctor
+    from ankyra.engines import commands
+    from ankyra.engines.base import DockOutcome, DockRequest
+    from ankyra.prep import receptor
+
+    lib = write_library(tmp_path / "lib.csv", [("A", "[Zn+2]"), ("B", "CCC"), ("C", "CCN")])
+    out = tmp_path / "out"
+    mapping = tmp_path / "mapping.json"
+    mapping.write_text('[null, {"B":1}, {"C":2}]')
+    cache = tmp_path / "cache"
+    argv = [
+        *al_argv(
+            lib,
+            out,
+            sample_num="1",
+            max_iter="3",
+            seed="15",
+            num_modes="4",
+            gpus="0,1",
+            batch_size="6",
+            max_batch_size="10",
+            vram_fraction="0.75",
+            core_atom_mapping=str(mapping),
+            cache_dir=str(cache),
+        ),
+        "--sf-name",
+        "unidock2",
+        "--no-cache",
+    ]
+    requested: list[dict[str, Any]] = []
+    called: list[str] = []
+
+    def prepare(pdb: str, **kwargs: Any) -> Any:
+        assert kwargs["cache"] is None
+        assert kwargs["private_outdir"] == out / commands.PRIVATE_WORK_DIRNAME
+        return receptor.PreparedReceptor(
+            path=RECEPTOR, format="dms", source=RECEPTOR, tool="fake", from_cache=False
+        )
+
+    class FakeGPU:
+        def dock(self, request: DockRequest, *, on_progress: Any) -> list[DockOutcome]:
+            cid = request.compounds[0][0]
+            assert request.heavy_atoms_by_id == {cid: 3}
+            called.append(cid)
+            result = DockOutcome(cid, -1.0)
+            on_progress(result)
+            return [result]
+
+        def describe(self) -> dict[str, Any]:
+            return {
+                "gpus": [len(called) - 1],
+                "initial_batch_size": len(called),
+                "initial_batch_sizes": {str(len(called) - 1): len(called)},
+            }
+
+    def build(engine: str, **kwargs: Any) -> FakeGPU:
+        assert engine == "unidock2"
+        requested.append(kwargs)
+        return FakeGPU()
+
+    monkeypatch.setattr(receptor, "prepare_receptor", prepare)
+    monkeypatch.setattr(commands, "_build_engine", build)
+    monkeypatch.setattr(doctor, "collect_gpus", lambda: ([], None, None))
+    code, stdout = run(argv)
+    assert code == ExitCode.PARTIAL
+    assert sorted(called) == ["B", "C"]
+    engine_settings = json.loads(stdout)["engine_settings"]
+    assert engine_settings["gpus"] == [0, 1]
+    assert engine_settings["initial_batch_size"] == 1
+    assert engine_settings["initial_batch_sizes"] == {"0": 1, "1": 2}
+    expected = dict(
+        exhaustiveness=512,
+        num_modes=4,
+        gpus="0,1",
+        batch_size=6,
+        max_batch_size=10,
+        vram_fraction=0.75,
+        cache_dir=str(cache),
+        use_cache=False,
+        resolved_mapping={"B": {"B": 1}, "C": {"C": 2}},
+    )
+    assert all({key: got[key] for key in expected} == expected for got in requested)
+    manifest = json.loads((out / "run_manifest.json").read_text())
+    assert manifest["settings"]["n_repeat"] == 512 and manifest["gpus"] == [
+        {"index": 0},
+        {"index": 1},
+    ]
+    assert not cache.exists()
+
+
+def test_al_vina_options_and_poses_are_saved_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ankyra.engines import commands, vina
+    from ankyra.engines.base import DockOutcome
+    from ankyra.io.results import load_progress
+    from ankyra.prep import receptor
+
+    lib = write_library(tmp_path / "lib.csv", [("A", "CCO")])
+    out = tmp_path / "out"
+    cache = tmp_path / "cache"
+    argv = [
+        *al_argv(
+            lib,
+            out,
+            workers="1",
+            cpu_per_worker="2",
+            num_modes="4",
+            max_iter="1",
+            seed="15",
+            cache_dir=str(cache),
+        ),
+        "--is-dump",
+    ]
+    argv[argv.index("--pdb") + 1] = str(FIXTURES / "receptor.prepared.pdbqt")
+    copied: list[str] = []
+    keep = commands.PoseStore.keep
+    prepare = receptor.prepare_receptor
+
+    def checked_prepare(pdb: str, **kwargs: Any) -> Any:
+        assert kwargs["cache"].root == cache / "receptor"
+        return prepare(pdb, **kwargs)
+
+    def counted(store: commands.PoseStore, outcome: DockOutcome) -> DockOutcome:
+        copied.append(outcome.compound_id)
+        return keep(store, outcome)
+
+    def dock(cid: str, *args: Any, **kwargs: Any) -> DockOutcome:
+        poses = Path(kwargs["outdir"])
+        poses.mkdir(parents=True, exist_ok=True)
+        pose = poses / f"{cid}.pdbqt"
+        pose.write_text("test pose")
+        return DockOutcome(cid, -2.0, pose_path=str(pose))
+
+    monkeypatch.setattr(commands.PoseStore, "keep", counted)
+    monkeypatch.setattr(receptor, "prepare_receptor", checked_prepare)
+    monkeypatch.setattr(vina, "vina_binary", lambda: "vina")
+    monkeypatch.setattr(vina, "dock_one", dock)
+    code, stdout = run(argv)
+    assert code == 0
+    settings = json.loads(stdout)["engine_settings"]
+    assert settings["exhaustiveness"] == 8 and settings["num_modes"] == 4
+    assert settings["cpu_per_worker"] == 2 and settings["workers"] == 1
+    assert copied == ["A"]
+    pose = load_progress(out / "docking_progress.jsonl")["A"].pose_path
+    assert pose and Path(pose).read_text() == "test pose"
