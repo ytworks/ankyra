@@ -329,3 +329,24 @@ def test_predict_without_models_raises() -> None:
     surrogate = EnsembleSurrogate(trainer=OptunaLGBMFoldTrainer())
     with pytest.raises(RuntimeError, match="学習していない"):
         surrogate.predict(np.eye(2))
+
+
+@pytest.mark.parametrize(
+    ("budget", "elapsed", "fired"),
+    [(21600, 0.5, False), (10, 10, True), (10, 11, True), (None, 50000, False)],
+)
+def test_budget_requires_an_elapsed_deadline(
+    monkeypatch: pytest.MonkeyPatch, budget: int | None, elapsed: float, fired: bool
+) -> None:
+    import optuna_integration.lightgbm as tuner_lgb
+
+    from ankyra.al import model
+
+    # 試行数が少なくても、上限に達していないときは警告しない。
+    times = iter([7.0, 7.0 + elapsed])
+    monkeypatch.setattr(model, "monotonic", lambda: next(times))
+    monkeypatch.setattr(tuner_lgb, "train", lambda *args, **kwargs: object())
+    trainer = OptunaLGBMFoldTrainer(seed=42, time_budget_s=budget)
+    trainer.train_fold(np.eye(4), np.arange(4.0), np.eye(2), np.arange(2.0))
+    assert trainer.trials_per_fold == [0]
+    assert trainer.budget_fired is fired
