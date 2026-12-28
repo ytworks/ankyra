@@ -336,3 +336,16 @@ def test_map_unordered_emits_no_fork_warning() -> None:
         map_unordered(_double, [(1,), (2,)], workers=2)
     messages = [str(w.message) for w in caught]
     assert not [m for m in messages if "fork()" in m], messages
+
+
+def test_stop_drains_only_submitted_cpu_tasks() -> None:
+    seen: list[int] = []
+    results = map_unordered(
+        _double,
+        [(n,) for n in range(20)],
+        workers=2,
+        on_result=seen.append,
+        stop_requested=lambda: bool(seen),
+    )
+    assert seen == results
+    assert sorted(results) == [0, 2]

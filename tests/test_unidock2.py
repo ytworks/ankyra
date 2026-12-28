@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import shutil
+import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -17,6 +19,7 @@ from ankyra.engines.base import DockOutcome, DockRequest
 from ankyra.engines.unidock2 import (
     TAG_SCORE,
     UNIDOCK2_CONFIG_SCHEMA,
+    MultiGpuUniDock2Engine,
     UniDock2Settings,
     build_config,
     parse_pose_sdf,
@@ -29,8 +32,10 @@ from ankyra.parallel.gpu import (
     DEFAULT_INITIAL_BATCH,
     GROWTH_FACTOR,
     BatchTuner,
+    GpuInfo,
     discover_gpus,
     looks_like_oom,
+    parse_gpu_spec,
     resolve_gpus,
     run_batches,
     size_bucket,
@@ -258,7 +263,7 @@ def fake_three_gpus(monkeypatch: pytest.MonkeyPatch, *, allowed: str | None = No
     import shutil
     import subprocess
 
-    lines = "\n".join(f"{index}, FakeGPU, 81920" for index in range(3))
+    lines = "\n".join(f"{index}, FakeGPU, 81920, 40960" for index in range(3))
     uuids = "\n".join(f"{index}, GPU-0000-{index:04d}" for index in range(3))
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/nvidia-smi")
     monkeypatch.setattr(
@@ -286,6 +291,7 @@ def test_resolve_gpus_interpretations(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     fake_three_gpus(monkeypatch)
     assert resolve_gpus("all") == [0, 1, 2]
+    assert discover_gpus()[0].memory_free_mib == 40960
     assert resolve_gpus(None) == resolve_gpus("all")
     # 「0枚」は常に無意味なので、裸の 0 は番号として読む
     assert resolve_gpus("0") == [0]
@@ -310,11 +316,22 @@ def test_resolve_gpus_within_the_allowed_devices(monkeypatch: pytest.MonkeyPatch
         resolve_gpus("0,")  # 0番は許可されていない
 
 
-@pytest.mark.parametrize("bad", ["x", "-1", "1.5"])
-def test_resolve_gpus_rejects_garbage(bad: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_three_gpus(monkeypatch)
-    with pytest.raises(UsageError):
-        resolve_gpus(bad)
+def test_parse_gpu_spec_needs_no_devices(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ankyra.parallel import gpu
+
+    def forbidden() -> list[GpuInfo]:
+        pytest.fail("構文の検査で実機を調べている")
+
+    monkeypatch.setattr(gpu, "discover_gpus", forbidden)
+    assert parse_gpu_spec(None) is None
+    assert parse_gpu_spec(" All ") is None
+    assert parse_gpu_spec("0") == parse_gpu_spec("0,") == [0]
+    assert parse_gpu_spec("2") == 2
+    assert parse_gpu_spec("2,") == [2]
+    assert parse_gpu_spec(" 2, 0, ") == [2, 0]
+    for bad in ("", "   ", ",", "x", "-1", "1.5", "1,1", "0,00", ",0", "0,,1", "0,,", "0,-1"):
+        with pytest.raises(UsageError):
+            resolve_gpus(bad)
 
 
 # --------------------------------------------------------------------------
@@ -326,6 +343,7 @@ def test_oom_detection() -> None:
     assert looks_like_oom("OOM while allocating")
     assert not looks_like_oom("配位子の読み込みに失敗した")
     assert not looks_like_oom(None)
+    assert not looks_like_oom("CUDA error: invalid device ordinal")
 
 
 def test_size_bucket() -> None:
@@ -354,6 +372,7 @@ def test_tuner_never_goes_below_one(tmp_path: Path) -> None:
     for _ in range(5):
         tuner.shrink()
     assert tuner.suggest() == 1
+    assert tuner.grow() == 2
 
 
 def test_tuner_caches_the_learned_value(tmp_path: Path) -> None:
@@ -475,14 +494,14 @@ def test_run_batches_gives_up_at_one_compound(tmp_path: Path) -> None:
     assert all("out of memory" in (o.error or "") for o in outcomes)
 
 
-def test_run_batches_does_not_split_on_other_failures(tmp_path: Path) -> None:
-    """メモリ不足以外の失敗で分割しない（無駄な再実行をしない）。"""
+def test_run_batches_does_not_split_on_receptor_failure(tmp_path: Path) -> None:
+    """受容体が不正なら化合物を分けて再試行しても直らない。"""
     attempts: list[int] = []
 
     def dock(batch: list[tuple[str, Path]], workdir: Path, gpu: int) -> list[DockOutcome]:
         attempts.append(len(batch))
         return [
-            DockOutcome(compound_id=cid, score=None, error="配位子が読めなかった")
+            DockOutcome(compound_id=cid, score=None, error="受容体が読めなかった")
             for cid, _ in batch
         ]
 
@@ -499,10 +518,13 @@ def test_run_batches_does_not_split_on_other_failures(tmp_path: Path) -> None:
 
 def test_run_batches_uses_separate_workdirs_per_gpu(tmp_path: Path) -> None:
     """ワーカごとに作業ディレクトリを分ける（unidock2_temp の衝突を避ける）。"""
-    dirs: set[str] = set()
+    dirs: dict[int, str] = {}
+    ready = threading.Barrier(2, timeout=5)
 
     def dock(batch: list[tuple[str, Path]], workdir: Path, gpu: int) -> list[DockOutcome]:
-        dirs.add(workdir.name)
+        if gpu not in dirs:
+            dirs[gpu] = workdir.name
+            ready.wait()
         return [DockOutcome(compound_id=cid, score=-5.0) for cid, _ in batch]
 
     run_batches(
@@ -513,8 +535,9 @@ def test_run_batches_uses_separate_workdirs_per_gpu(tmp_path: Path) -> None:
         batch_size=2,
         tuner=BatchTuner(initial=2, cache_path=tmp_path / "t.json"),
     )
-    assert len(dirs) >= 1
-    assert all(name.startswith("gpu") for name in dirs)
+    assert set(dirs) == {0, 1}
+    assert len(set(dirs.values())) == 2
+    assert all(name.startswith(f"gpu{gpu}_") for gpu, name in dirs.items())
 
 
 def test_run_batches_empty(tmp_path: Path) -> None:
@@ -530,7 +553,6 @@ def test_run_batches_empty(tmp_path: Path) -> None:
 @pytest.mark.gpu
 @pytest.mark.skipif(not (has_unidock2 and has_gpu), reason="unidock2 か GPU が無い")
 def test_real_docking_on_one_gpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from ankyra.engines.unidock2 import MultiGpuUniDock2Engine
     from ankyra.prep.cache import PrepCache
     from ankyra.prep.ligand import remove_error_compounds, write_sdf_files
     from ankyra.prep.receptor import prepare_receptor
@@ -542,7 +564,7 @@ def test_real_docking_on_one_gpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     prepared = remove_error_compounds([("A", "CCO"), ("B", "c1ccccc1")], embed_seed=42)
     files = write_sdf_files(prepared.prepared, tmp_path / "lig")
 
-    engine = MultiGpuUniDock2Engine(gpus=[0], batch_size=2)
+    engine = MultiGpuUniDock2Engine(gpus=resolve_gpus("1"), batch_size=2)
     outcomes = engine.dock(
         DockRequest(
             compounds=list(files.paths.items()),
@@ -562,7 +584,6 @@ def test_real_docking_on_one_gpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 @pytest.mark.skipif(not (has_unidock2 and n_gpus >= 2), reason="unidock2 が無いか GPU が2枚ない")
 def test_real_docking_on_two_gpus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """**2枚までで検証する**（指示書10章）。枚数は定数で書かない。"""
-    from ankyra.engines.unidock2 import MultiGpuUniDock2Engine
     from ankyra.prep.cache import PrepCache
     from ankyra.prep.ligand import remove_error_compounds, write_sdf_files
     from ankyra.prep.receptor import prepare_receptor
@@ -575,7 +596,7 @@ def test_real_docking_on_two_gpus(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     prepared = remove_error_compounds([(f"L{i}", s) for i, s in enumerate(smiles)], embed_seed=42)
     files = write_sdf_files(prepared.prepared, tmp_path / "lig")
 
-    engine = MultiGpuUniDock2Engine(gpus=[0, 1], batch_size=2)
+    engine = MultiGpuUniDock2Engine(gpus=resolve_gpus("2"), batch_size=2)
     outcomes = engine.dock(
         DockRequest(
             compounds=list(files.paths.items()),
@@ -586,6 +607,7 @@ def test_real_docking_on_two_gpus(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             seed=42,
         )
     )
+    assert engine.used_gpus == engine.gpus
     assert [o.compound_id for o in outcomes] == list(files.paths), "入力順に戻る"
     assert all(o.ok for o in outcomes), [o.error for o in outcomes]
 
@@ -618,3 +640,241 @@ def test_build_config_uses_absolute_paths(tmp_path: Path, monkeypatch: pytest.Mo
         config["Preprocessing"]["output_docking_pose_sdf_file_name"],
     ):
         assert Path(value).is_absolute(), f"相対パスが残っている: {value}"
+
+
+def test_memory_budget_controls_batch_growth(tmp_path: Path) -> None:
+    total = 96 * 1024
+    cache = tmp_path / "cache.json"
+    whole = BatchTuner(gpu_memory_mib=total, cache_path=cache)
+    half = BatchTuner(gpu_memory_mib=total, vram_fraction=0.45, cache_path=cache)
+    busy = BatchTuner(gpu_memory_mib=total, gpu_free_mib=total // 4, cache_path=cache)
+    assert whole.suggest() == 16
+    assert whole.suggest() > half.suggest() > busy.suggest() >= 1
+    assert whole.limit > half.limit > busy.limit
+    # 過去に学習済みの件数も今回の空き容量で制限する。
+    cache.write_text(json.dumps({whole.key: 2048}), encoding="utf-8")
+    full = BatchTuner(gpu_memory_mib=total, gpu_free_mib=0, cache_path=cache)
+    assert full.suggest() == full.grow() == 1
+    for fraction in (0.0, -0.1, 1.1, float("nan")):
+        with pytest.raises(UsageError):
+            BatchTuner(vram_fraction=fraction, cache_path=cache)
+
+
+def test_tuners_merge_concurrent_saves(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    cache = tmp_path / "tuning.json"
+    tuners = [BatchTuner(gpu_name=f"GPU{i}", initial=i + 1, cache_path=cache) for i in range(6)]
+    ready = threading.Barrier(len(tuners), timeout=5)
+
+    def save(tuner: BatchTuner) -> None:
+        ready.wait()
+        tuner.save()
+
+    with ThreadPoolExecutor(max_workers=len(tuners)) as pool:
+        list(pool.map(save, tuners))
+    assert json.loads(cache.read_text()) == {tuner.key: tuner.current for tuner in tuners}
+
+
+def test_tuning_is_independent_for_identical_gpus(tmp_path: Path) -> None:
+    cache = tmp_path / "tuning.json"
+    tuners: dict[int, BatchTuner] = {}
+
+    def factory(gpu: int, bucket: str) -> BatchTuner:
+        tuners[gpu] = BatchTuner(initial=4, bucket=bucket, cache_path=cache)
+        return tuners[gpu]
+
+    def dock(batch: list[tuple[str, Path]], workdir: Path, gpu: int) -> list[DockOutcome]:
+        if gpu == 0 and len(batch) > 2:
+            return [DockOutcome(cid, error="CUDA out of memory") for cid, _ in batch]
+        return [DockOutcome(cid, score=-1) for cid, _ in batch]
+
+    outcomes = run_batches(
+        _fake_compounds(8),
+        dock=dock,
+        workdir=tmp_path,
+        gpus=[0, 1],
+        tuner_factory=factory,
+    )
+    assert len(outcomes) == 8 and all(item.ok for item in outcomes)
+    assert tuners[0].current == 2
+    assert tuners[1].current == 6
+    assert json.loads(cache.read_text()) == {tuners[0].key: 2}
+
+
+def test_invalid_ligand_does_not_discard_the_rest_of_the_batch(tmp_path: Path) -> None:
+    def dock(batch: list[tuple[str, Path]], workdir: Path, gpu: int) -> list[DockOutcome]:
+        if any(cid == "C001" for cid, _ in batch):
+            return [DockOutcome(cid, error="invalid ligand") for cid, _ in batch]
+        return [DockOutcome(cid, score=-1) for cid, _ in batch]
+
+    recorded: list[DockOutcome] = []
+    outcomes = run_batches(
+        _fake_compounds(4),
+        dock=dock,
+        workdir=tmp_path,
+        gpus=[0],
+        batch_size=4,
+        on_progress=recorded.append,
+    )
+    assert sorted(item.compound_id for item in outcomes) == ["C000", "C001", "C002", "C003"]
+    assert [item.compound_id for item in outcomes if not item.ok] == ["C001"]
+    assert recorded == outcomes
+
+
+def test_worker_errors_propagate_and_cancel_other_workers(tmp_path: Path) -> None:
+    ready = threading.Barrier(2, timeout=5)
+    cancelled = threading.Event()
+    finished = threading.Event()
+
+    def dock(batch: list[tuple[str, Path]], workdir: Path, gpu: int) -> list[DockOutcome]:
+        workdir.mkdir()
+        ready.wait()
+        if gpu == 0:
+            raise RuntimeError("worker error on 0")
+        if cancelled.wait(timeout=5) and workdir.is_dir():
+            finished.set()
+        return []
+
+    with pytest.raises(RuntimeError, match="worker error on 0"):
+        run_batches(
+            _fake_compounds(6),
+            dock=dock,
+            workdir=tmp_path,
+            gpus=[0, 1],
+            batch_size=2,
+            cancelled=cancelled,
+        )
+    assert cancelled.is_set() and finished.is_set()
+    assert not list(tmp_path.glob("gpu*"))
+
+
+def _fake_device_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ankyra.engines import unidock2
+    from ankyra.parallel import gpu
+
+    monkeypatch.setattr(unidock2, "unidock2_binary", lambda: "fake-unidock2")
+    monkeypatch.setattr(unidock2, "_engine_version", lambda _: "0.6.3")
+    monkeypatch.setattr(
+        gpu, "discover_gpus", lambda: [GpuInfo(3, "A", 96 * 1024), GpuInfo(5, "B", 48 * 1024)]
+    )
+
+
+def test_engine_uses_real_size_buckets_and_restores_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ankyra.engines import unidock2
+
+    _fake_device_setup(monkeypatch)
+    seen: list[list[str]] = []
+
+    def dock(batch: list[tuple[str, Path]], **kwargs: Any) -> list[DockOutcome]:
+        seen.append([cid for cid, _ in batch])
+        return [DockOutcome(cid, score=-1) for cid, _ in batch]
+
+    monkeypatch.setattr(unidock2, "dock_batch", dock)
+    engine = MultiGpuUniDock2Engine(gpus=[3], cache_dir=tmp_path, vram_fraction=0.45)
+    compounds = _fake_compounds(24)
+    sizes = {cid: (18 if index % 2 == 0 else 52) for index, (cid, _) in enumerate(compounds)}
+    request = DockRequest(
+        compounds,
+        tmp_path / "r",
+        (0, 0, 0),
+        (10, 10, 10),
+        tmp_path / "work",
+        heavy_atoms_by_id=sizes,
+    )
+    outcomes = engine.dock(request)
+    assert [len(batch) for batch in seen] == [8, 4, 8, 4]
+    assert all(len({sizes[cid] for cid in batch}) == 1 for batch in seen)
+    assert [item.compound_id for item in outcomes] == [cid for cid, _ in compounds]
+    assert engine.describe()["initial_batch_sizes"] == {"3": 8}
+    assert engine.describe()["vram_fraction"] == 0.45
+    records = json.loads((tmp_path / "batch_tuning.json").read_text())
+    assert {key.split("|")[3] for key in records} == {"small", "extra"}
+
+
+def test_engine_reports_only_used_devices_and_completed_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ankyra.engines import unidock2
+
+    _fake_device_setup(monkeypatch)
+    recorded: list[DockOutcome] = []
+
+    def dock(batch: list[tuple[str, Path]], **kwargs: Any) -> list[DockOutcome]:
+        return [DockOutcome(cid, error="unavailable") for cid, _ in batch]
+
+    monkeypatch.setattr(unidock2, "dock_batch", dock)
+    engine = MultiGpuUniDock2Engine(gpus=[3, 5], use_cache=False, cache_dir=tmp_path)
+    request = DockRequest(
+        _fake_compounds(45),
+        tmp_path / "r",
+        (0, 0, 0),
+        (10, 10, 10),
+        tmp_path / "work",
+        stop_requested=lambda: bool(recorded),
+    )
+    outcomes = engine.dock(request, on_progress=recorded.append)
+    assert engine.describe()["initial_batch_sizes"] == {"3": 16, "5": 8}
+    assert len(outcomes) == len(recorded) == 24
+    assert [o.compound_id for o in outcomes] == [cid for cid, _ in request.compounds[:24]]
+    assert not (tmp_path / "batch_tuning.json").exists()
+    recorded.clear()
+    engine.batch_size = 50
+    engine.max_batch_size = 3
+    request.compounds[:] = _fake_compounds(2)
+    engine.dock(request)
+    assert engine.describe()["gpus"] == [3]
+    assert engine.describe()["initial_batch_size"] == 2
+
+
+def test_batch_writes_local_device_config_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from ankyra.engines import unidock2
+
+    writes: list[Path] = []
+
+    def write(path: Path, config: dict[str, Any]) -> None:
+        writes.append(path)
+        write_config(path, config)
+
+    def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert kwargs["env"]["CUDA_VISIBLE_DEVICES"] == "5"
+        config = yaml.safe_load(Path(command[-1]).read_text())
+        assert config["Hardware"]["gpu_device_id"] == 0
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(unidock2, "write_config", write)
+    monkeypatch.setattr(unidock2, "run_gpu_command", run)
+    unidock2.dock_batch(
+        _fake_compounds(1),
+        receptor=tmp_path / "r",
+        center=(0, 0, 0),
+        size=(10, 10, 10),
+        workdir=tmp_path,
+        gpu_device_id=5,
+        settings=UniDock2Settings(),
+        binary="fake",
+        seed=None,
+        keep_poses=False,
+    )
+    assert writes == [tmp_path / "config.yaml"]
+
+
+def test_python_api_cannot_override_parent_device_mask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ankyra.errors import EnvironmentNotReady
+
+    _fake_device_setup(monkeypatch)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,5")
+    engine = MultiGpuUniDock2Engine(gpus=[0], use_cache=False)
+    request = DockRequest(
+        _fake_compounds(1), tmp_path / "r", (0, 0, 0), (10, 10, 10), tmp_path / "work"
+    )
+    with pytest.raises(EnvironmentNotReady, match="GPU"):
+        engine.dock(request)

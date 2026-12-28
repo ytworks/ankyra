@@ -59,6 +59,7 @@ class DockOutcome:
     #: 失敗の理由。成功なら ``None``。
     error: str | None = None
     elapsed_s: float | None = None
+    failure_reason: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -120,6 +121,8 @@ class DockRequest:
     #: ポーズファイルを保存するか（``--is-dump``）。
     dump_poses: bool = False
     seed: int | None = None
+    heavy_atoms_by_id: dict[str, int] = field(default_factory=dict)
+    stop_requested: Callable[[], bool] | None = None
 
     def __len__(self) -> int:
         return len(self.compounds)

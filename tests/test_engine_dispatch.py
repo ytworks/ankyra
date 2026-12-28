@@ -30,6 +30,8 @@ def test_mask_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> N
     assert visible_device_mask() == [1, 3]
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     assert visible_device_mask() == [], "空は「1枚も使わせない」の意味"
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,-1,2")
+    assert visible_device_mask() == [1]
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
     assert visible_device_mask() is None, "未設定は制限なし"
 

@@ -10,10 +10,7 @@ RDKit や numpy を触った後のプロセスは必ずスレッドを持って�
 
 - **ワーカ数の既定は物理コア数。** コンテナの CPU 制限も見る。
 - **作業の分配は動的にする。** 化合物ごとに計算時間が大きく違うため、
-  固定分割にしない（`ProcessPoolExecutor.submit` を全件に出し、終わった順に受ける）。
-- 並列の実装は標準ライブラリを使う。`ray` は必須依存にしない。
-  複数ノードで回したい場合に備えて `--executor {process,ray}` を用意する
-  （`ray` は任意の追加依存）。
+  ワーカ数だけ投入し、完了するたびに補充する。途中停止後は実行中の分だけ回収する。
 """
 
 from __future__ import annotations
@@ -21,7 +18,7 @@ from __future__ import annotations
 import multiprocessing
 import os
 from collections.abc import Callable, Sequence
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -108,6 +105,7 @@ def map_unordered(
     *,
     workers: int | None = None,
     on_result: Callable[[ResultT], None] | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> list[ResultT]:
     """``tasks`` を並列に処理し、**終わった順に**集めて返す。
 
@@ -133,9 +131,14 @@ def map_unordered(
             on_result(value)
         return value
 
+    results: list[ResultT] = []
     if count == 1:
         # 1件ずつなら、プロセスを起こす費用のほうが高い
-        return [record(_call(function, task)) for task in tasks]
+        for task in tasks:
+            if stop_requested is not None and stop_requested():
+                break
+            results.append(record(_call(function, task)))
+        return results
 
     log.debug(
         "プロセス並列で %d 件を %d ワーカで処理する",
@@ -143,12 +146,17 @@ def map_unordered(
         count,
         extra={"n_tasks": len(tasks), "workers": count},
     )
-    results: list[ResultT] = []
     with ProcessPoolExecutor(max_workers=count, mp_context=safe_context()) as executor:
-        # 全件を投入して、終わった順に受ける。これが動的な分配になる
-        # （固定分割にすると、重い化合物が偏ったワーカの終了を待つことになる）。
-        pending = {executor.submit(_call, function, task) for task in tasks}
-        while pending:
+        pending: set[Future[ResultT]] = set()
+        remaining = iter(tasks)
+        while True:
+            while len(pending) < count and not (stop_requested and stop_requested()):
+                next_task = next(remaining, None)
+                if next_task is None:
+                    break
+                pending.add(executor.submit(_call, function, next_task))
+            if not pending:
+                break
             done, pending = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:
                 results.append(record(future.result()))
