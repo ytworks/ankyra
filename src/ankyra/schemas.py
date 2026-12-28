@@ -80,6 +80,8 @@ class DockResult(ResultModel):
     box: BoxInfo
     reference: dict[str, Any] | None = Field(default=None, description="テンプレートの情報")
     n_input: int
+    failure_rate_exceeded: bool
+    n_unprocessed: int
     n_docked: int
     n_failed: int
     n_resumed: int
@@ -111,7 +113,7 @@ class CycleResult(ResultModel):
     n_dropped_by_error_filter: int
     trained: bool = Field(description="偽なら学習できず、予測は前のサイクルのまま")
     training_failures: list[str]
-    trials_per_fold: list[int] = Field(description="探索の試行数。少なければ打ち切りの疑い")
+    trials_per_fold: list[int] = Field(description="fold ごとの完了試行数")
     budget_fired: bool = Field(description="真なら時間上限で打ち切られた可能性がある")
     train: SetStats
     test: SetStats
@@ -177,6 +179,9 @@ class DryRunResult(ResultModel):
     n_targets: int = Field(description="計算対象の件数")
     planned_commands: list[list[str]] = Field(description="実行予定の外部コマンド")
     estimated_seconds: float | None = Field(description="所要時間の見積り。分からなければ null")
+    estimate_reason: str | None = Field(
+        default=None, description="見積りの根拠、または算出できない理由"
+    )
 
 
 #: 結果のスキーマ。`ankyra schema <名前>` で出せる。

@@ -80,6 +80,101 @@ def _common_options() -> _Parser:
     return parent
 
 
+def _add_engine_arguments(parser: argparse.ArgumentParser) -> None:
+    """dock と al で同じオプションを登録する。"""
+    parser.add_argument(
+        "--num-modes",
+        "--num_modes",
+        dest="num_modes",
+        type=int,
+        default=None,
+        help="出力するポーズ数（既定は Vina 9、Uni-Dock2 10）",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="同時に走らせるプロセス数（既定は物理コア数）",
+    )
+    parser.add_argument(
+        "--cpu-per-worker",
+        "--cpu_per_worker",
+        dest="cpu_per_worker",
+        type=int,
+        default=None,
+        help="1プロセスが使うスレッド数（既定 1）",
+    )
+    parser.add_argument(
+        "--template-sdf",
+        "--template_sdf",
+        dest="template_sdf",
+        default=None,
+        metavar="FILE",
+        help="テンプレートドッキングの参照化合物（Uni-Dock2 のみ）",
+    )
+    parser.add_argument(
+        "--no-cache",
+        "--no_cache",
+        dest="no_cache",
+        action="store_true",
+        default=None,
+        help="受容体と GPU バッチ調整のキャッシュを使わない",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        "--cache_dir",
+        dest="cache_dir",
+        default=None,
+        metavar="DIR",
+        help="キャッシュの置き場所",
+    )
+    parser.add_argument(
+        "--core-atom-mapping",
+        "--core_atom_mapping",
+        dest="core_atom_mapping",
+        default=None,
+        metavar="FILE",
+        help="共通骨格の原子対応を手で指定する JSON（既定は自動）",
+    )
+    parser.add_argument(
+        "--min-core-atoms",
+        "--min_core_atoms",
+        dest="min_core_atoms",
+        type=int,
+        default=None,
+        help="共通骨格とみなす最小の重原子数（既定は参照化合物の重原子数の半分）",
+    )
+    parser.add_argument(
+        "--gpus",
+        dest="gpus",
+        default=None,
+        help="使う GPU（all / 0,1 のような番号 / 枚数の数値。既定 all、Uni-Dock2 のみ）",
+    )
+    parser.add_argument(
+        "--batch-size",
+        "--batch_size",
+        dest="batch_size",
+        default=None,
+        help="1回に投入する化合物の件数。auto（既定）か整数（Uni-Dock2 のみ）",
+    )
+    parser.add_argument(
+        "--max-batch-size",
+        "--max_batch_size",
+        dest="max_batch_size",
+        type=int,
+        default=None,
+        help="投入件数の上限（Uni-Dock2 のみ）",
+    )
+    parser.add_argument(
+        "--vram-fraction",
+        "--vram_fraction",
+        dest="vram_fraction",
+        type=float,
+        default=None,
+        help="投入件数の目安に使う GPU メモリの割合（既定 0.9、Uni-Dock2 のみ）",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """引数の定義。"""
     parser = _Parser(
@@ -276,29 +371,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--exhaustiveness",
         type=int,
         default=None,
-        help="探索の強さ（Vina の既定は 8）。--num-modes と --cpu-per-worker とは独立",
-    )
-    dock.add_argument(
-        "--num-modes",
-        "--num_modes",
-        dest="num_modes",
-        type=int,
-        default=None,
-        help="出力するポーズ数（Vina の既定は 9）",
-    )
-    dock.add_argument(
-        "--workers",
-        type=int,
-        default=None,
-        help="同時に走らせるプロセス数（既定は物理コア数）",
-    )
-    dock.add_argument(
-        "--cpu-per-worker",
-        "--cpu_per_worker",
-        dest="cpu_per_worker",
-        type=int,
-        default=None,
-        help="1プロセスが使うスレッド数（既定 1）",
+        help="探索の強さ（既定は Vina 8、Uni-Dock2 512）。--num-modes と --cpu-per-worker とは独立",
     )
     dock.add_argument(
         "--is-dump",
@@ -309,20 +382,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="ポーズファイルを保存する",
     )
     dock.add_argument(
-        "--template-sdf",
-        "--template_sdf",
-        dest="template_sdf",
-        default=None,
-        metavar="FILE",
-        help="テンプレートドッキングの参照化合物（Uni-Dock2 のみ）",
-    )
-    dock.add_argument(
         "--max-failure-rate",
         "--max_failure_rate",
         dest="max_failure_rate",
         type=float,
         default=None,
-        help="この割合を超えて失敗したら記録する（既定 1.0）",
+        help="失敗割合がこの値を超えた時点で新規投入を止める（既定 1.0）",
     )
     dock.add_argument(
         "--resume",
@@ -332,22 +397,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="完了済みの化合物を再計算しない",
     )
     dock.add_argument(
-        "--no-cache",
-        "--no_cache",
-        dest="no_cache",
-        action="store_true",
-        default=None,
-        help="受容体のキャッシュを使わない",
-    )
-    dock.add_argument(
-        "--cache-dir",
-        "--cache_dir",
-        dest="cache_dir",
-        default=None,
-        metavar="DIR",
-        help="キャッシュの置き場所",
-    )
-    dock.add_argument(
         "--dry-run",
         "--dry_run",
         dest="dry_run",
@@ -355,51 +404,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="実行せず、予定と見積りを出す",
     )
-    dock.add_argument(
-        "--core-atom-mapping",
-        "--core_atom_mapping",
-        dest="core_atom_mapping",
-        default=None,
-        metavar="FILE",
-        help="共通骨格の原子対応を手で指定する JSON（既定は自動）",
-    )
-    dock.add_argument(
-        "--min-core-atoms",
-        "--min_core_atoms",
-        dest="min_core_atoms",
-        type=int,
-        default=None,
-        help="共通骨格とみなす最小の重原子数（既定は参照化合物の重原子数の半分）",
-    )
-    dock.add_argument(
-        "--gpus",
-        dest="gpus",
-        default=None,
-        help="使う GPU（all / 0,1 のような番号 / 枚数の数値。既定 all、Uni-Dock2 のみ）",
-    )
-    dock.add_argument(
-        "--batch-size",
-        "--batch_size",
-        dest="batch_size",
-        default=None,
-        help="1回に投入する化合物の件数。auto（既定）か整数（Uni-Dock2 のみ）",
-    )
-    dock.add_argument(
-        "--max-batch-size",
-        "--max_batch_size",
-        dest="max_batch_size",
-        type=int,
-        default=None,
-        help="投入件数の上限（Uni-Dock2 のみ）",
-    )
-    dock.add_argument(
-        "--vram-fraction",
-        "--vram_fraction",
-        dest="vram_fraction",
-        type=float,
-        default=None,
-        help="GPU メモリのうち使ってよい割合（既定 0.9、Uni-Dock2 のみ）",
-    )
+    _add_engine_arguments(dock)
     dock.set_defaults(
         handler=_handle_dock, required_values=("pdb", "libpath"), manifest_dir_attr="resultpath"
     )
@@ -415,14 +420,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     add_al_arguments(al)
-    al.add_argument(
-        "--template-sdf",
-        "--template_sdf",
-        dest="template_sdf",
-        default=None,
-        metavar="FILE",
-        help="テンプレートドッキングの参照化合物（Uni-Dock2 のみ）",
-    )
+    _add_engine_arguments(al)
     al.add_argument(
         "--dry-run",
         "--dry_run",
@@ -430,15 +428,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=None,
         help="実行せず、解決後の設定と対象件数を出す",
-    )
-    al.add_argument(
-        "--min-core-atoms",
-        "--min_core_atoms",
-        dest="min_core_atoms",
-        type=int,
-        default=None,
-        metavar="N",
-        help="共通骨格とみなす最小の重原子数（既定は参照化合物の重原子数の半分、下限6）",
     )
     al.add_argument(
         "--resume",
@@ -531,37 +520,21 @@ def _handle_al(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
     result = run_al(
         **values,
         seed=args.seed,
-        template_sdf=args.template_sdf,
+        **_engine_arguments(args),
         log_format=getattr(args, "log_format", None) or "text",
         quiet=bool(getattr(args, "json_output", False)),
         dry_run=bool(args.dry_run),
         resume=bool(args.resume),
-        min_core_atoms=args.min_core_atoms,
     )
     _write_result(result, args, stdout)
     return result.exit_code
 
 
-def _handle_dock(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
-    from ankyra.engines.commands import run_dock
-
-    result = run_dock(
-        engine=args.engine,
-        pdb=args.pdb,
-        libpath=args.libpath,
-        center=args.center,
-        size=args.size,
-        boxfile=args.boxfile,
-        resultpath=args.resultpath or ".",
-        idcol=args.idcol,
-        exhaustiveness=args.exhaustiveness,
+def _engine_arguments(args: argparse.Namespace) -> dict[str, Any]:
+    return dict(
         num_modes=args.num_modes,
         workers=args.workers,
         cpu_per_worker=args.cpu_per_worker,
-        seed=args.seed,
-        dump_poses=bool(args.dump_poses),
-        max_failure_rate=(args.max_failure_rate if args.max_failure_rate is not None else 1.0),
-        resume=bool(args.resume),
         use_cache=not bool(args.no_cache),
         cache_dir=args.cache_dir,
         template_sdf=args.template_sdf,
@@ -570,6 +543,28 @@ def _handle_dock(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
         gpus=args.gpus,
         batch_size=_batch_size(args.batch_size),
         max_batch_size=args.max_batch_size,
+        vram_fraction=args.vram_fraction,
+    )
+
+
+def _handle_dock(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
+    from ankyra.engines.commands import run_dock
+
+    result = run_dock(
+        engine=args.engine,
+        **_engine_arguments(args),
+        pdb=args.pdb,
+        libpath=args.libpath,
+        center=args.center,
+        size=args.size,
+        boxfile=args.boxfile,
+        resultpath=args.resultpath or ".",
+        idcol=args.idcol,
+        exhaustiveness=args.exhaustiveness,
+        seed=args.seed,
+        dump_poses=bool(args.dump_poses),
+        max_failure_rate=(args.max_failure_rate if args.max_failure_rate is not None else 1.0),
+        resume=bool(args.resume),
         dry_run=bool(args.dry_run),
     )
     _write_result(result, args, stdout)
