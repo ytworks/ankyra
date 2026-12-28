@@ -404,7 +404,7 @@ def test_docking_results_persist_per_compound(
     # 新規実行は同じ設定でも履歴を使わない。設定を変えた実行でも旧行を残さない。
     for extra in ([], ["--seed", "2"]):
         before = len(calls)
-        assert run([*argv, *extra])[0] == ExitCode.OK
+        assert run([*argv, *extra, "--force"])[0] == ExitCode.OK
         assert len(calls) == before + 2
         assert len(progress.read_text().splitlines()) == 2
         assert run([*argv, *extra, "--resume"])[0] == ExitCode.OK

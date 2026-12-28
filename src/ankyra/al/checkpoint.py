@@ -123,6 +123,21 @@ def _number(value: Any) -> float:
     return float(value)
 
 
+def _count(value: Any) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError("件数と乱数状態の整数には 0 以上の整数が必要")
+    return value
+
+
+def _same_setting(saved: Any, wanted: Any) -> bool:
+    # JSON の true と 1、false と 0 は区別する。center と size の各要素も同様。
+    if isinstance(saved, list) and isinstance(wanted, list):
+        return len(saved) == len(wanted) and all(
+            _same_setting(left, right) for left, right in zip(saved, wanted, strict=True)
+        )
+    return isinstance(saved, bool) == isinstance(wanted, bool) and saved == wanted
+
+
 def _record_to_compound(record: dict[str, Any], *, featurize: Any) -> Compound:
     compound: Compound = {
         "ID": str(record["ID"]),
@@ -144,9 +159,9 @@ def _record_to_chart_row(record: dict[str, Any]) -> ChartRow:
         q75=_number(record["q75"]),
         q100=_number(record["q100"]),
         coeficient=_number(record["coeficient"]),
-        n_eval=int(record["n_eval"]),
-        n_remain=int(record["n_remain"]),
-        n_lib_total=int(record["n_lib_total"]),
+        n_eval=_count(record["n_eval"]),
+        n_remain=_count(record["n_remain"]),
+        n_lib_total=_count(record["n_lib_total"]),
     )
 
 
@@ -193,6 +208,32 @@ def _invalid_constant(value: str) -> None:
     raise ValueError(f"JSON の数値として無効な値: {value}")
 
 
+def _validate_numbers(payload: dict[str, Any]) -> None:
+    """dry-run でも、特徴量の計算やグローバル乱数の復元前に数値を検証する。"""
+    for name in ("cycle", "n_initial_library", "n_restart"):
+        _count(payload[name])
+    for group in ("docked", "undocked"):
+        for record in payload[group]:
+            for key in ("Docking", "Predict", "Confidence"):
+                _number(record[key])
+    for row in payload["chart_rows"]:
+        _record_to_chart_row(row)
+
+    rng = payload["rng"]
+    # int() や NumPy 配列への変換で不正な値が整数に丸められる前に検査する。
+    keys = rng["key"]
+    if (
+        rng["kind"] != "MT19937"
+        or not isinstance(keys, list)
+        or len(keys) != 624
+        or any(_count(value) >= 2**32 for value in keys)
+        or _count(rng["position"]) > len(keys)
+        or _count(rng["has_gauss"]) > 1
+        or not math.isfinite(_number(rng["cached_gaussian"]))
+    ):
+        raise ValueError("乱数状態が不正である")
+
+
 def read_checkpoint(
     resultpath: str | Path,
     *,
@@ -236,10 +277,6 @@ def read_checkpoint(
             not isinstance(payload.get(name), list)
             for name in ("docked", "undocked", "chart_rows", "excluded", "failures")
         )
-        or any(
-            not isinstance(payload.get(name), int) or payload[name] < 0
-            for name in ("cycle", "n_initial_library", "n_restart")
-        )
     ):
         raise UsageError(
             ErrorCode.RESUME_CONFIG_MISMATCH,
@@ -249,7 +286,7 @@ def read_checkpoint(
     changed = [
         f"{key}: {stored.get(key)!r} → {wanted[key]!r}"
         for key in RESUME_CRITICAL_KEYS
-        if key not in stored or stored[key] != wanted[key]
+        if key not in stored or not _same_setting(stored[key], wanted[key])
     ]
     if changed:
         raise UsageError(
@@ -259,6 +296,14 @@ def read_checkpoint(
             "--max-iter と --resultpath は変えてよい（回す回数を増やすのが再開の用途）",
         )
 
+    try:
+        _validate_numbers(payload)
+    except (KeyError, TypeError, ValueError, OverflowError) as error:
+        raise UsageError(
+            ErrorCode.RESUME_CONFIG_MISMATCH,
+            f"状態ファイルの数値が不正である: {target}（{error}）",
+            "前回の状態ファイルを復元するか、新しい --resultpath で実行すること",
+        ) from error
     return payload
 
 

@@ -18,8 +18,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+import re
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final
 
@@ -46,6 +47,7 @@ DOCK_RESULT_COLUMNS: Final[tuple[str, ...]] = (
 
 #: 化合物1件ごとの状態を追記するファイル名。
 PROGRESS_FILENAME: Final[str] = "progress.jsonl"
+_PROGRESS_FORMAT: Final[int] = 2
 
 #: ドッキング結果の CSV のファイル名。
 DOCK_RESULT_FILENAME: Final[str] = "docking_results.csv"
@@ -117,13 +119,15 @@ class ProgressStamp:
     `A,CCO` のスコア -2.547 が `A,c1ccccc1` の行に入った）。受容体・ボックス・
     エンジンを変えた場合も同じで、古いスコアがそのまま使われる。
 
-    そこで各行に2つを書く。
+    そこで各行に2つの指紋を書く。
 
     - ``compound``: その化合物の SMILES の指紋
     - ``settings``: スコアに効く設定（受容体の**内容**、ボックス、エンジン、
       探索の強さ、ポーズ数、シード、テンプレート）の指紋
 
     どちらかが変わっていれば、その行は「同じ計算の結果」ではない。
+    PDB を変換した場合は、変換を行わない dry-run の照合用に変換前後の
+    SHA-256 も保存する。従来の format 2 の設定指紋には手を加えない。
     """
 
     #: ID から SMILES への対応。
@@ -134,6 +138,8 @@ class ProgressStamp:
     #: ファイル全体のハッシュでは、**どの化合物にどれが当たったか**が変わった
     #: 場合を捕まえられない（ID も SMILES も同じままなので）。
     extra_by_id: dict[str, Any] = field(default_factory=dict)
+    receptor_source_sha256: str | None = None
+    receptor_prepared_sha256: str | None = None
 
     def of(self, compound_id: str) -> dict[str, str | int]:
         extra = self.extra_by_id.get(compound_id)
@@ -141,13 +147,17 @@ class ProgressStamp:
             "smiles": self.smiles_by_id.get(compound_id, ""),
             "extra": extra,
         }
-        return {
-            "format": 2,
+        result: dict[str, str | int] = {
+            "format": _PROGRESS_FORMAT,
             "compound": _fingerprint(
                 json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
             ),
             "settings": self.settings,
         }
+        if self.receptor_source_sha256 is not None and self.receptor_prepared_sha256 is not None:
+            result["receptor_source_sha256"] = self.receptor_source_sha256
+            result["receptor_prepared_sha256"] = self.receptor_prepared_sha256
+        return result
 
 
 def _fingerprint(text: str) -> str:
@@ -208,6 +218,25 @@ def _record_to_outcome(record: dict[str, Any]) -> DockOutcome:
     )
 
 
+def check_progress_paths(*paths: Path, resume: bool, force: bool) -> None:
+    """設定合成後、前処理や出力先の変更より前に呼ぶ。空の履歴も保護する。"""
+    if resume and force:
+        raise UsageError(
+            ErrorCode.CONFLICTING_ARGUMENTS,
+            "--resume と --force は同時に使えない",
+            "再開するには --resume、進捗を初期化するには --force だけを指定すること",
+        )
+    if not resume and not force:
+        for path in paths:
+            if path.exists() or path.is_symlink():
+                raise UsageError(
+                    ErrorCode.CONFLICTING_ARGUMENTS,
+                    f"出力先に既存の進捗がある（{path}）",
+                    "--resume で再開するか、別の --resultpath を指定すること。"
+                    "既存の進捗を初期化してよい場合のみ --force を指定すること",
+                )
+
+
 def reset_progress(path: str | Path) -> None:
     """新規実行では、このコマンドの履歴だけを空のファイルと差し替える。"""
     with atomic_write(path):
@@ -243,6 +272,11 @@ def append_progress(
     return written
 
 
+def _finite_number(value: Any) -> bool:
+    # JSON の true/false は Python では int の一種で math.isfinite も通ってしまう。
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def _validate_record(record: Any) -> DockOutcome:
     if (
         not isinstance(record, dict)
@@ -257,24 +291,89 @@ def _validate_record(record: Any) -> DockOutcome:
         if value is not None and not isinstance(value, str):
             raise ValueError("エラーまたはポーズのパスが文字列でない")
     for number in (outcome.score, outcome.intra, outcome.elapsed_s):
-        if number is not None and not math.isfinite(number):
-            raise ValueError("有限でない数値")
+        if number is not None and not _finite_number(number):
+            raise ValueError("結果には有限な数値または null が必要")
     for pose in outcome.poses:
-        if not math.isfinite(pose.affinity) or any(
-            v is not None and not math.isfinite(v) for v in vars(pose).values()
+        if pose.affinity is None or any(
+            v is not None and not _finite_number(v) for v in vars(pose).values()
         ):
-            raise ValueError("ポーズに有限でない数値")
+            raise ValueError("ポーズの数値が不正である")
     return outcome
 
 
+_RESUME_HINT = "前回と同じ入力・設定で再開するか、--resume を外して別の --resultpath で実行すること"
+
+
+def _check_stamp(
+    stamp: ProgressStamp,
+    stored: Any,
+    cid: str,
+    location: str,
+    settings_for_prepared: Callable[[str], str] | None,
+) -> ProgressStamp:
+    """対象行を照合し、以降の行にも使う設定指紋を返す。"""
+    if not isinstance(stored, dict) or stored.get("format") != _PROGRESS_FORMAT:
+        raise UsageError(
+            ErrorCode.RESUME_CONFIG_MISMATCH,
+            f"以前の形式の履歴で、設定を検証できない（{location}）",
+            "以前の版で再開するか、--resume を外して新しい --resultpath で実行すること",
+        )
+
+    def mismatch(reason: str) -> UsageError:
+        return UsageError(
+            ErrorCode.RESUME_CONFIG_MISMATCH,
+            f"{reason}ので再開できない（{location}）",
+            _RESUME_HINT,
+        )
+
+    has_hashes = "receptor_source_sha256" in stored or "receptor_prepared_sha256" in stored
+    if settings_for_prepared is not None and not has_hashes:
+        raise UsageError(
+            ErrorCode.RESUME_CONFIG_MISMATCH,
+            f"履歴に変換前後の受容体の指紋が無く、--dry-run では照合できない（{location}）",
+            "前回と同じ変換済み PDBQT または DMS を --pdb に指定するか、"
+            "--dry-run を外して --resume で再開すること",
+        )
+    # 変換済みファイルの直接指定では、従来どおり settings 内の変換物の指紋で照合する。
+    if stamp.receptor_source_sha256 is not None and has_hashes:
+        if stored.get("receptor_source_sha256") != stamp.receptor_source_sha256:
+            raise mismatch("変換前の受容体が前回と違う")
+        prepared = stored.get("receptor_prepared_sha256")
+        if not isinstance(prepared, str) or not re.fullmatch(r"[0-9a-f]{64}", prepared):
+            raise mismatch("変換後の受容体の指紋が不正である")
+        if settings_for_prepared is not None and stamp.receptor_prepared_sha256 is None:
+            # dry-run では最初の対象行だけで設定指紋を再構成し、以降は同じ変換物を要求する。
+            stamp = replace(
+                stamp, settings=settings_for_prepared(prepared), receptor_prepared_sha256=prepared
+            )
+        if prepared != stamp.receptor_prepared_sha256:
+            raise mismatch("変換後の受容体が一致しない")
+
+    if stored.get("settings") != stamp.settings:
+        raise mismatch("前回の計算と設定が違う")
+    if stored.get("compound") != stamp.of(cid)["compound"]:
+        raise mismatch(f"同じ ID の化合物または原子対応が前回と違う（{cid}）")
+    return stamp
+
+
 def load_progress(
-    path: str | Path, *, stamp: ProgressStamp | None = None, repair_tail: bool = True
+    path: str | Path,
+    *,
+    stamp: ProgressStamp | None = None,
+    repair_tail: bool = True,
+    settings_for_prepared: Callable[[str], str] | None = None,
 ) -> dict[str, DockOutcome]:
     """今回の入力に対応する履歴を照合する。同一 ID は最後の結果を採用する。
 
     改行前に中断された末尾の JSON だけは無視する。次の追記と連結しないよう、
     すべての検査が済んでから末尾を直す。dry-run は repair_tail=False で読む。
+    PDB の dry-run は settings_for_prepared に保存済みの変換物の SHA-256 から
+    設定指紋を作る関数を渡す。実際の変換物の再照合は本実行で行う。
     """
+    if settings_for_prepared is not None:
+        if stamp is None or stamp.receptor_source_sha256 is None:
+            raise ValueError("受容体の暫定照合には変換前の指紋が必要")
+        repair_tail = False
     target = Path(path)
     if not target.is_file():
         return {}
@@ -282,7 +381,6 @@ def load_progress(
     completed: dict[str, DockOutcome] = {}
     truncate_at: int | None = None
     needs_newline = False
-    hint = "前回と同じ入力・設定で再開するか、--resume を外して別の --resultpath で実行すること"
     with target.open("rb") as handle:
         for lineno, line in enumerate(handle, 1):
             if not line.strip():
@@ -299,33 +397,20 @@ def load_progress(
                 raise UsageError(
                     ErrorCode.RESUME_CONFIG_MISMATCH,
                     f"履歴 {target} の {lineno} 行目が不正である（{exc}）",
-                    hint,
+                    _RESUME_HINT,
                 ) from exc
 
             cid = outcome.compound_id
             if stamp is not None:
                 if cid not in stamp.smiles_by_id:
                     continue
-                stored = record.get("input")
-                expected = stamp.of(cid)
-                if not isinstance(stored, dict) or stored.get("format") != expected["format"]:
-                    raise UsageError(
-                        ErrorCode.RESUME_CONFIG_MISMATCH,
-                        f"以前の形式の履歴で、設定を検証できない（{target} の {lineno} 行目）",
-                        "以前の版で再開するか、--resume を外して新しい --resultpath で実行すること",
-                    )
-                elif stored.get("settings") != expected["settings"]:
-                    reason = "前回の計算と設定が違う"
-                elif stored.get("compound") != expected["compound"]:
-                    reason = f"同じ ID の化合物または原子対応が前回と違う（{cid}）"
-                else:
-                    reason = ""
-                if reason:
-                    raise UsageError(
-                        ErrorCode.RESUME_CONFIG_MISMATCH,
-                        f"{reason}ので再開できない（{target} の {lineno} 行目）",
-                        hint,
-                    )
+                stamp = _check_stamp(
+                    stamp,
+                    record.get("input"),
+                    cid,
+                    f"{target} の {lineno} 行目",
+                    settings_for_prepared,
+                )
             completed[cid] = outcome
 
     if repair_tail and truncate_at is not None:
@@ -355,6 +440,7 @@ __all__ = [
     "PROGRESS_FILENAME",
     "ProgressStamp",
     "append_progress",
+    "check_progress_paths",
     "load_progress",
     "reset_progress",
     "settings_fingerprint",

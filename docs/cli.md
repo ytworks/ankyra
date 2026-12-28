@@ -278,7 +278,7 @@ ankyra dock --engine {vina,unidock2} --pdb FILE --libpath FILE
             [--gpus SPEC] [--batch-size auto|N] [--max-batch-size N]  # Uni-Dock2
             [--vram-fraction R] [--cache-dir DIR] [--no-cache]
             [--template-sdf FILE] [--core-atom-mapping FILE] [--min-core-atoms N]
-            [--is-dump] [--resume] [--seed N] [--max-failure-rate R] [--dry-run] [--json]
+            [--is-dump] [--resume | --force] [--seed N] [--max-failure-rate R] [--dry-run] [--json]
 ```
 
 `--engine` は `--sf-name` という名前でも受け付ける（能動学習と同じ引数名）。
@@ -344,11 +344,21 @@ Vina はプロセス並列が `--batch` より速いことを実測で確認し�
 | `poses/` | `--is-dump` のときのポーズファイル |
 
 `Docking` 列は最良スコアで、**失敗は空欄**にする（能動学習側で NaN として読む）。
-`--resume` を付けない新規実行では、既存の進捗ファイルを初期化する。`--resume` のときは、
+出力先に `progress.jsonl` がある場合、空ファイルでも `--resume` か `--force` が必要。
+両方の指定も、両方の省略も終了コード2になる。既存の進捗を消してやり直すときにだけ
+`--force` を使う。別の出力先ならそのまま新規実行できる。`--resume` のときは、
 今回の入力にない ID を無視し、入力にある ID は SMILES、原子対応、受容体、ボックス、
 探索条件、ポーズ保存の有無などを照合する。中断で書きかけの末尾行は読み飛ばす。
 途中行の破損、設定不一致、旧形式の履歴は `resume_config_mismatch`（終了コード2）になる。
 旧形式のまま続行するには以前の版を使う。新規実行には別の出力先を指定する。
+
+`dock --resume --dry-run` では、今回の入力のうち完了済みの件数（失敗を含む）を
+`n_resumed`、残件数を `n_targets` に返す。残り0件なら予定コマンドは空で見積りは0秒。
+進捗の修復・受容体変換・ファイル出力はしない。準備済みの受容体は内容を直接照合する。
+生 PDB のときは、履歴に保存した元の PDB と変換物の SHA-256 を使って元の入力と設定を確認する。
+`receptor_check: pending_conversion` は件数が暫定であり、本実行で変換後の内容を再照合することを示す。
+これらのハッシュが無い従来の形式2では、生 PDB の dry-run は終了コード2になる。
+同一の変換済み受容体を渡すか、通常の `--resume` で照合できる。
 
 #### 失敗した化合物をやり直す（`--retry-failed` は作らない）
 
@@ -428,7 +438,7 @@ ankyra al --libpath FILE --pdb FILE
           [--workers N] [--cpu-per-worker N] [--num-modes N]
           [--gpus SPEC] [--batch-size auto|N] [--max-batch-size N] [--vram-fraction R]
           [--template-sdf FILE] [--core-atom-mapping FILE] [--min-core-atoms N]
-          [--cache-dir DIR] [--no-cache] [--seed N] [--resume] [--dry-run] [--json]
+          [--cache-dir DIR] [--no-cache] [--seed N] [--resume | --force] [--dry-run] [--json]
 ```
 
 | 引数 | 既定 | 意味 |
@@ -505,7 +515,9 @@ ankyra al --libpath FILE --pdb FILE
 
 #### `--resume`（再開）
 
-`--resume` を付けない新規実行は以前の進捗を引き継がない。再開に使う `al_state.json` は
+`al_state.json` または `docking_progress.jsonl` がある場合は、`--resume` で再開するか、
+`--force` で AL の進捗を初期化する。どちらも指定しない場合と併用した場合は終了コード2。
+`--dry-run` では初期化しない。再開に使う `al_state.json` は
 初回の選択前（`cycle=0`）と、各サイクルの完了時に書く。
 
 - `--resume` は最後に完了したサイクルの次から続ける。中断したサイクルの計算済み分は

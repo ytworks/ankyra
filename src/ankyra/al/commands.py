@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
-from ankyra.al.checkpoint import load_state, read_checkpoint, save_state
+from ankyra.al.checkpoint import load_state, read_checkpoint, save_state, state_path
 from ankyra.al.compound import Compound
 from ankyra.al.library import (
     Featurizer,
@@ -46,6 +46,7 @@ from ankyra.io.box import Box, resolve_box
 from ankyra.io.results import (
     ProgressStamp,
     append_progress,
+    check_progress_paths,
     load_progress,
     reset_progress,
     settings_fingerprint,
@@ -371,9 +372,14 @@ def run_al(
     quiet: bool = False,
     dry_run: bool = False,
     resume: bool = False,
+    force: bool = False,
 ) -> CommandResult:
     """能動学習を回す。引数名は PLAN.md 3.2 の表のとおり。"""
     engine: EngineName = normalize_engine(sf_name)
+    outdir = Path(resultpath)
+    check_progress_paths(
+        state_path(outdir), outdir / AL_DOCKING_PROGRESS, resume=resume, force=force
+    )
 
     from ankyra.engines.commands import (
         _dry_run_payload,
@@ -435,6 +441,7 @@ def run_al(
         "is_dump": is_dump,
         "seed": seed,
         "resume": resume,
+        "force": force,
         "cache_dir": cache_dir,
         "use_cache": use_cache,
     }
@@ -529,7 +536,6 @@ def run_al(
         resume=resume,
     )
 
-    outdir = Path(resultpath)
     outdir.mkdir(parents=True, exist_ok=True)
     configure_logging(
         log_format="json" if log_format == "json" else "text",

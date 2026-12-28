@@ -29,6 +29,7 @@ from ankyra.io.results import (
     PROGRESS_FILENAME,
     ProgressStamp,
     append_progress,
+    check_progress_paths,
     load_progress,
     reset_progress,
     settings_fingerprint,
@@ -99,6 +100,7 @@ def run_dock(
     dump_poses: bool = False,
     max_failure_rate: float = 1.0,
     resume: bool = False,
+    force: bool = False,
     use_cache: bool = True,
     cache_dir: str | Path | None = None,
     template_sdf: str | Path | None = None,
@@ -121,6 +123,9 @@ def run_dock(
     )
 
     engine_name = normalize_engine(engine)
+    outdir = Path(resultpath)
+    progress_path = outdir / PROGRESS_FILENAME
+    check_progress_paths(progress_path, resume=resume, force=force)
     options = resolve_engine_options(
         engine_name,
         exhaustiveness=exhaustiveness,
@@ -147,7 +152,6 @@ def run_dock(
         if core_atom_mapping is not None
         else None
     )
-    outdir = Path(resultpath)
     settings = {
         **options,
         "engine": engine_name,
@@ -160,34 +164,25 @@ def run_dock(
         "min_core_atoms": min_core_atoms,
         "resultpath": str(outdir),
         "resume": resume,
+        "force": force,
         "cache_dir": str(cache_dir) if cache_dir is not None else None,
         "use_cache": use_cache,
         "max_failure_rate": max_failure_rate,
         "box": box.to_dict(),
     }
-    if dry_run:
-        return CommandResult(
-            payload=_dry_run_payload(
-                engine_name=engine_name,
-                pdb=Path(pdb),
-                box=box,
-                n_targets=len(library),
-                settings=settings,
-            ),
-            exit_code=ExitCode.OK,
+    source = Path(pdb)
+    fmt = RECEPTOR_FORMAT[engine_name]
+    needs_conversion = source.suffix.lower() != f".{fmt}"
+    if not source.is_file():
+        raise InputError(
+            ErrorCode.INPUT_NOT_FOUND,
+            f"受容体のファイルが無い: {source}",
+            "--pdb に実在するファイルを与えること",
         )
 
-    receptor = prepare_receptor(
-        pdb,
-        fmt=RECEPTOR_FORMAT[engine_name],
-        cache=PrepCache(cache_dir, kind="receptor") if use_cache else None,
-        private_outdir=outdir / PRIVATE_WORK_DIRNAME,
-    )
-    progress_path = outdir / PROGRESS_FILENAME
-    stamp = ProgressStamp(
-        smiles_by_id=smiles_by_id,
-        extra_by_id=mapping or {},
-        settings=settings_fingerprint(
+    def fingerprint(prepared_sha256: str) -> str:
+        # 既存の v2 履歴との互換性のため、変換前の指紋は設定と別に保存する。
+        return settings_fingerprint(
             {
                 **{
                     key: settings.get(key)
@@ -202,15 +197,56 @@ def run_dock(
                         "min_core_atoms",
                     )
                 },
-                "receptor": file_sha256(receptor.path),
-                "receptor_format": receptor.format,
+                "receptor": prepared_sha256,
+                "receptor_format": fmt,
                 "template_sdf": file_sha256(template_sdf) if template_sdf is not None else None,
                 "core_atom_mapping": file_sha256(core_atom_mapping)
                 if core_atom_mapping is not None
                 else None,
             }
-        ),
+        )
+
+    def make_stamp(prepared: Path | None) -> ProgressStamp:
+        digest = file_sha256(prepared) if prepared is not None else None
+        return ProgressStamp(
+            smiles_by_id=smiles_by_id,
+            extra_by_id=mapping or {},
+            settings=fingerprint(digest) if digest is not None else "",
+            receptor_source_sha256=file_sha256(source) if needs_conversion else None,
+            receptor_prepared_sha256=digest if needs_conversion else None,
+        )
+
+    if dry_run:
+        resumed = 0
+        if resume:
+            resumed = len(
+                load_progress(
+                    progress_path,
+                    stamp=make_stamp(None if needs_conversion else source),
+                    repair_tail=False,
+                    settings_for_prepared=fingerprint if needs_conversion else None,
+                )
+            )
+        payload = _dry_run_payload(
+            engine_name=engine_name,
+            pdb=source,
+            box=box,
+            n_targets=len(library) - resumed,
+            settings=settings,
+        )
+        if resume:
+            payload["n_resumed"] = resumed
+            if resumed:
+                payload["receptor_check"] = "pending_conversion" if needs_conversion else "verified"
+        return CommandResult(payload=payload, exit_code=ExitCode.OK)
+
+    receptor = prepare_receptor(
+        pdb,
+        fmt=fmt,
+        cache=PrepCache(cache_dir, kind="receptor") if use_cache else None,
+        private_outdir=outdir / PRIVATE_WORK_DIRNAME,
     )
+    stamp = make_stamp(receptor.path)
     if not resume:
         reset_progress(progress_path)
     results = load_progress(progress_path, stamp=stamp) if resume else {}

@@ -207,7 +207,10 @@ Options shared by most commands:
 `dock` and `prep ligands` also accept `--max-failure-rate` (default 1.0). When the failure
 rate among newly completed compounds exceeds the limit, ankyra stops submitting work,
 collects in-flight results and exits with code 3. Check `failure_rate_exceeded` and
-`n_unprocessed` in the JSON result. Starting `dock` or `al` without `--resume` resets prior progress.
+`n_unprocessed` in the JSON result. If `dock` or `al` finds existing progress, it exits with code 2. Use `--resume` to continue,
+choose a new output directory, or explicitly reset that command’s progress with `--force`.
+Use `dock --resume --dry-run` to check the remaining count without changing any files.
+With a raw PDB, counts are provisional until the real run verifies the converted receptor.
 
 ### Important `dock` and `al` options
 

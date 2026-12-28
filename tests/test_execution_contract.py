@@ -132,7 +132,7 @@ def test_dock_stops_and_resumes_only_unfinished(
     assert called == ["A", "B", "C"]
     assert run(*args, "--resume", "--is-dump")[0] == 2
     assert run(*args, "--resume", "--min-core-atoms", "7")[0] == 2
-    assert run(*args, "--seed", "3")[0] == 3
+    assert run(*args, "--seed", "3", "--force")[0] == 3
     assert run(*args, "--seed", "3", "--resume")[1]["n_resumed"] == 3
     assert called == ["A", "B", "C"] * 2
 
@@ -286,3 +286,91 @@ def test_dock_refuses_legacy_progress_without_modifying_it(
     assert error["code"] == "resume_config_mismatch"
     assert "以前の版" in error["hint"] and "--resultpath" in error["hint"]
     assert path.read_bytes() == legacy
+
+
+@pytest.mark.parametrize(
+    ("command", "filename"),
+    [("dock", "progress.jsonl"), ("al", "al_state.json"), ("al", "docking_progress.jsonl")],
+)
+@pytest.mark.parametrize("content", [b"", b"previous run"])
+def test_progress_guard_precedes_any_output(
+    tmp_path: Path, command: str, filename: str, content: bytes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = dock_args(tmp_path)
+    args[0] = command
+    out = tmp_path / "out"
+    out.mkdir()
+    history = out / filename
+    history.write_bytes(content)
+    config = tmp_path / "settings.json"
+    config.write_text('{"force":true}')
+    for extra in ([], ["--dry-run"]):
+        assert run(*args, *extra)[0] == 2
+        err = capsys.readouterr().err
+        assert all(flag in err for flag in ("--resume", "--force", "--resultpath"))
+        assert run(*args, *extra, "--resume", "--config", str(config))[0] == 2
+        assert "--force" in capsys.readouterr().err
+    assert run(*args, "--force", "--dry-run")[0] == 0
+    assert list(out.iterdir()) == [history]
+    assert history.read_bytes() == content
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_read_only_dock_resume_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: bool
+) -> None:
+    from ankyra.engines import commands, vina
+    from ankyra.prep.receptor import PreparedReceptor
+
+    args = dock_args(tmp_path)
+    prepared = Path(args[2])
+    source = prepared
+    if raw:
+        source = tmp_path / "source.pdb"
+        source.write_text("source")
+        args[2] = str(source)
+        monkeypatch.setattr(
+            commands,
+            "prepare_receptor",
+            lambda *a, **kw: PreparedReceptor(prepared, "pdbqt", source, "test", False),
+        )
+    monkeypatch.setattr(vina, "vina_binary", lambda: "vina")
+    monkeypatch.setattr(vina, "dock_one", lambda cid, *a, **kw: DockOutcome(cid, error="failed"))
+    assert run(*args)[0] == 3
+    out = tmp_path / "out"
+    progress = out / "progress.jsonl"
+    with progress.open("ab") as f:
+        f.write(b'{"id":')
+
+    def snapshot() -> dict[Path, bytes]:
+        return {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    preview = [*args, "--resume", "--dry-run"]
+    with monkeypatch.context() as guard:
+        guard.setattr(commands, "prepare_receptor", lambda *a, **kw: pytest.fail("converted"))
+        guard.setattr(commands, "_build_engine", lambda *a, **kw: pytest.fail("engine"))
+        guard.setattr(cli, "_engine_versions", lambda *a, **kw: pytest.fail("versions"))
+        code, plan = run(*preview)
+        assert code == 0
+        DryRunResult.model_validate(plan)
+        assert plan["n_resumed"] == 3 and plan["n_targets"] == 0
+        assert plan["planned_commands"] == [] and plan["estimated_seconds"] == 0
+        assert plan["receptor_check"] == ("pending_conversion" if raw else "verified")
+        text = io.StringIO()
+        assert cli.main(preview, stdout=text) == 0
+        assert ("暫定" in text.getvalue()) is raw
+        assert run(*preview, "--seed", "123")[0] == 2
+        Path(args[4]).write_text("ID,SMILES\nA,CCO\nD,CCO\n")
+        code, plan = run(*preview)
+        assert code == 0 and (plan["n_resumed"], plan["n_targets"]) == (1, 1)
+        assert len(plan["planned_commands"]) == 1
+        source.write_text("changed")
+        assert run(*preview)[0] == 2
+        assert snapshot() == before
+    if raw:
+        source.write_text("source")
+        prepared.write_text("different conversion")
+        assert run(*preview)[0] == 0
+        assert run(*args, "--resume")[0] == 2
+        assert progress.read_bytes() == before[progress]
