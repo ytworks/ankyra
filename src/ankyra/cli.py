@@ -15,6 +15,7 @@ import argparse
 import logging
 import sys
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import IO, Any, Final
 
@@ -549,6 +550,7 @@ def _handle_al(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
 
 def _engine_arguments(args: argparse.Namespace) -> dict[str, Any]:
     return dict(
+        _output_stack=args.output_stack,
         force=bool(args.force),
         num_modes=args.num_modes,
         workers=args.workers,
@@ -725,6 +727,7 @@ NON_CONFIGURABLE: Final = frozenset(
         "required_values",
         "manifest_dir_attr",
         "resolved_output_dir",
+        "output_stack",
         "config",
         "resolved_settings",
         "used_gpu_ids",
@@ -1036,6 +1039,7 @@ def main(argv: Sequence[str] | None = None, *, stdout: IO[str] | None = None) ->
         return int(ExitCode.USAGE)
 
     started_at = utc_now()
+    args.output_stack = ExitStack()
     try:
         # 設定ファイルを**入力の検証より前に**合成する（docs/cli.md §2）。
         # 既定値 → ファイル → 明示したコマンドライン引数、の順。
@@ -1103,6 +1107,8 @@ def main(argv: Sequence[str] | None = None, *, stdout: IO[str] | None = None) ->
             )
         )
         return int(ExitCode.FAILURE)
+    finally:
+        args.output_stack.close()
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -6,7 +6,7 @@ import fcntl
 import os
 import stat
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -68,7 +68,12 @@ class ProgressSession:
 
 @contextmanager
 def progress_session(
-    progress: Path, *, resume: bool, force: bool, checkpoint: Path | None = None
+    progress: Path,
+    *,
+    resume: bool,
+    force: bool,
+    checkpoint: Path | None = None,
+    output_stack: ExitStack | None = None,
 ) -> Iterator[ProgressSession]:
     """本実行の前処理・履歴修復から、終了時の後片付けまでロックを保つ。
 
@@ -92,7 +97,10 @@ def progress_session(
             f"出力先を開けない: {directory}（{error}）",
             "読み書きできるディレクトリを --resultpath に指定すること",
         ) from error
-    try:
+    # CLI はコマンドから戻った後にもマニフェストを書く。API 直接呼び出しは
+    # ここを出た時点で、CLI は成功時・失敗時とも記録を書き終えた時点で解放する。
+    with ExitStack() as local:
+        (output_stack if output_stack is not None else local).callback(os.close, fd)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
@@ -117,5 +125,3 @@ def progress_session(
             if not resume and not force:
                 session._discard_unused()
             raise
-    finally:
-        os.close(fd)

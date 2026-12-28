@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -353,6 +354,7 @@ def run_al(
     dry_run: bool = False,
     resume: bool = False,
     force: bool = False,
+    _output_stack: ExitStack | None = None,
 ) -> CommandResult:
     """能動学習を回す。引数名は PLAN.md 3.2 の表のとおり。"""
     engine: EngineName = normalize_engine(sf_name)
@@ -491,7 +493,11 @@ def run_al(
         return CommandResult(payload=payload, exit_code=ExitCode.OK)
 
     with progress_session(
-        outdir / AL_DOCKING_PROGRESS, resume=resume, force=force, checkpoint=state_path(outdir)
+        outdir / AL_DOCKING_PROGRESS,
+        resume=resume,
+        force=force,
+        checkpoint=state_path(outdir),
+        output_stack=_output_stack,
     ) as session:
         featurizer = Featurizer(radius=degrees, nbits=nbits)
         if resume:

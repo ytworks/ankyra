@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import tempfile
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final
@@ -195,6 +196,7 @@ def run_dock(
     vram_fraction: float | None = None,
     on_start: RunStarted | None = None,
     dry_run: bool = False,
+    _output_stack: ExitStack | None = None,
 ) -> CommandResult:
     """ドッキングを1回走らせる。"""
     from ankyra.prep.template import (
@@ -324,7 +326,9 @@ def run_dock(
                 payload["receptor_check"] = "pending_conversion" if needs_conversion else "verified"
         return CommandResult(payload=payload, exit_code=ExitCode.OK)
 
-    with progress_session(progress_path, resume=resume, force=force) as session:
+    with progress_session(
+        progress_path, resume=resume, force=force, output_stack=_output_stack
+    ) as session:
         if on_start is not None:
             on_start(outdir, settings)
         receptor = prepare_receptor(

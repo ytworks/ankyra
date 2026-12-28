@@ -10,7 +10,7 @@ import pytest
 from ankyra import cli
 from ankyra.engines import vina
 from ankyra.engines.base import DockOutcome
-from ankyra.errors import EnvironmentNotReady, ErrorCode
+from ankyra.errors import EnvironmentNotReady, ErrorCode, UsageError
 from ankyra.io.run_guard import progress_session
 from ankyra.manifest import FAILED_MANIFEST_FILENAME, MANIFEST_FILENAME, RunManifest
 from ankyra.parallel import gpu
@@ -161,6 +161,36 @@ def test_initial_cleanup_preserves_changed_files(tmp_path: Path, change: str) ->
             other.replace(target)
         unavailable()
     assert progress.exists() and checkpoint.exists()
+
+
+@pytest.mark.parametrize("command", ["al", "dock"])
+@pytest.mark.parametrize("missing", [True, False])
+def test_output_lock_held_until_manifest_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, missing: bool
+) -> None:
+    out = tmp_path / "out"
+    args = [*arguments(command, out), "--workers", "1", "--json"]
+    if command == "al":
+        args.extend(["--min-score-cutoff", "-0.1"])
+    monkeypatch.setattr(vina, "vina_binary", unavailable if missing else lambda: "vina")
+    monkeypatch.setattr(vina, "dock_one", lambda cid, *a, **kw: DockOutcome(cid, -1))
+    checked = False
+
+    def versions(_: Any) -> dict[str, str]:
+        nonlocal checked
+        with (
+            pytest.raises(UsageError),
+            progress_session(out / "progress.jsonl", resume=False, force=True),
+        ):
+            pytest.fail("マニフェスト書き込み中の出力先が初期化できてしまう")
+        checked = True
+        return {}
+
+    monkeypatch.setattr(cli, "_engine_versions", versions)
+    assert cli.main(args, stdout=io.StringIO()) == (4 if missing else 0)
+    assert checked
+    with progress_session(out / "progress.jsonl", resume=False, force=True):
+        pass
 
 
 def test_prep_failure_uses_actual_destination(
