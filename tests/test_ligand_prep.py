@@ -203,6 +203,28 @@ def test_write_sdf_is_atomic(tmp_path: Path) -> None:
     assert [p.name for p in tmp_path.iterdir()] == ["ligands.sdf"], "一時ファイルを残さない"
 
 
+def test_write_sdf_files_reports_sdf_failure_and_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ankyra.prep.ligand as ligand_module
+
+    result = remove_error_compounds([("A", "CCO"), ("B", "CC"), ("C", "CCC")], embed_seed=5)
+    original = ligand_module.sdf_record
+
+    def flaky(ligand: PreparedLigand) -> str:
+        if ligand.id == "B":
+            raise RuntimeError("SDF 変換失敗")
+        return original(ligand)
+
+    monkeypatch.setattr(ligand_module, "sdf_record", flaky)
+    files = ligand_module.write_sdf_files(result.prepared, tmp_path)
+    assert list(files.paths) == ["A", "C"]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["A.sdf", "C.sdf"]
+    assert [failure.id for failure in files.failed] == ["B"]
+    assert files.failed[0].reason == DropReason.SDF_FAILED == "sdf_failed"
+    assert "SDF 変換失敗" in files.failed[0].detail
+
+
 def test_rdkit_does_not_flood_stderr(capfd: pytest.CaptureFixture[str]) -> None:
     """RDKit の C++ 側のログを止めていること。
 

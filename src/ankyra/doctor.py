@@ -3,7 +3,7 @@
 検査するもの:
 
 - ``vina`` バイナリの有無と版、``--version`` の実出力
-- Meeko / Open Babel / ``prepare_receptor`` の有無
+- 配位子変換用の Meeko と受容体変換用の Meeko / Open Babel の有無
 - ``unidock2`` と ``ud2`` の有無と版
 - RDKit / LightGBM / Optuna の版
 - CUDA の有無、ドライバ版、GPU の枚数・モデル名・メモリ量
@@ -278,8 +278,6 @@ def check_ligand_preparation() -> list[Check]:
     **配位子は Meeko だけ、受容体は Meeko か Open Babel。**
     `to_pdbqt()`（配位子）は Meeko を無条件に import するので、配位子側に
     Open Babel のフォールバックは無い。能力判定をこれに合わせる。
-    ADFRsuite の ``prepare_receptor`` は conda-forge に無いため任意扱い
-    （docs/engines.md §3）。
     """
     checks: list[Check] = []
 
@@ -353,14 +351,7 @@ def check_ligand_preparation() -> list[Check]:
             )
         )
 
-    # Vina は PDBQT しか受け取らないので、SMILES から計算するには
-    # Meeko か Open Babel のどちらかが必ず必要。両方無ければ vina は使えない。
-    # （Uni-Dock2 は SDF を受け取るのでこの検査は要らない）
-    # **実装に合わせる。** `prep/ligand.py` の `to_pdbqt()` は Meeko を無条件に
-    # import する。配位子側に Open Babel の経路は**無い**（受容体側にはある）。
-    # ここで `meeko or obabel` を可としていたため、Meeko が import できず
-    # Open Babel がある環境で `capabilities.vina=true` と答えたあと、
-    # 配位子の変換が全件失敗していた。能力判定は実装できていることだけを言う。
+    # 配位子の変換は Meeko が必須。受容体用のコマンドは別に検査する。
     checks.append(
         Check(
             name="ligand_prep",
@@ -383,23 +374,21 @@ def check_ligand_preparation() -> list[Check]:
         )
     )
 
-    prepare_receptor = shutil.which("prepare_receptor")
+    from ankyra.prep.receptor import receptor_tool
+
+    converter = receptor_tool("pdbqt")
+    if converter and converter[0] == "openbabel" and not obabel_ok:
+        converter = None
     checks.append(
         Check(
             name="prepare_receptor",
-            status="ok" if prepare_receptor else "missing",
-            requirement="optional",
-            detail=(
-                "ADFRsuite の受容体前処理（任意）"
-                if prepare_receptor
-                else "ADFRsuite が無い。受容体は Meeko で処理する"
-            ),
-            path=prepare_receptor,
-            hint=(
-                None
-                if prepare_receptor
-                else "必須ではない。ADFRsuite は conda-forge に無く、CCSB から別途入手する"
-            ),
+            requirement="vina",
+            status="ok" if converter else "missing",
+            detail=f"受容体の PDBQT 化（{converter[0]}）"
+            if converter
+            else "受容体の PDBQT 変換コマンドが無い",
+            path=converter[1] if converter else None,
+            hint=None if converter else "mk_prepare_receptor.py または obabel を PATH に入れること",
         )
     )
     return checks
@@ -411,7 +400,7 @@ _REQUIRED_PACKAGES: Final[dict[str, tuple[str, str]]] = {
     "lightgbm": ("lightgbm", "pip install lightgbm"),
     "optuna": ("optuna", "pip install optuna"),
     "optuna-integration": (
-        "optuna_integration",
+        "optuna_integration.lightgbm",
         "pip install 'optuna-integration[lightgbm]'",
     ),
     "scikit-learn": ("sklearn", "pip install scikit-learn"),

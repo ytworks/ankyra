@@ -10,19 +10,23 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from ankyra.errors import AnkyraError, ErrorCode, ExitCode
+from ankyra.config import validate_seed
+from ankyra.errors import AnkyraError, ErrorCode, ExitCode, UsageError
+from ankyra.io.atomic import atomic_write
 from ankyra.io.library import DEFAULT_ID_COLUMN, read_library
 from ankyra.logging_setup import get_logger
 from ankyra.prep.cache import PrepCache
 from ankyra.prep.ligand import (
-    LigandPreparationResult,
-    remove_error_compounds,
+    DroppedCompound,
+    DropReason,
+    prepare_one,
+    sdf_record,
     write_pdbqt_files,
-    write_sdf,
 )
 from ankyra.prep.receptor import DEFAULT_TIMEOUT_S, ReceptorFormat, prepare_receptor
 
@@ -47,21 +51,41 @@ class CommandResult:
     #: 違う場所へ書いてしまう（`prep ligands` が `./prepared` に出しているのに
     #: 記録はカレントに書かれ、直前の `dock` の記録を上書きしていた）。
     output_dir: str | None = None
+    resolved_settings: dict[str, Any] | None = None
 
 
-def _exit_code_for_failures(*, n_total: int, n_failed: int, max_failure_rate: float) -> ExitCode:
-    """化合物ごとの失敗から終了コードを決める。"""
-    if n_failed == 0:
-        return ExitCode.OK
-    rate = n_failed / n_total if n_total else 1.0
-    if rate > max_failure_rate:
-        log.error(
-            "失敗した割合 %.3f が上限 %.3f を超えた",
-            rate,
-            max_failure_rate,
-            extra={"failure_rate": rate, "max_failure_rate": max_failure_rate},
-        )
-    return ExitCode.PARTIAL
+@dataclass
+class FailureLimit:
+    """今回結果が確定した化合物だけで判定する。上限を一度超えたら再投入しない。"""
+
+    maximum: float
+    completed: int = 0
+    failed: int = 0
+    exceeded: bool = False
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.maximum <= 1:
+            raise UsageError(
+                ErrorCode.INVALID_ARGUMENT,
+                "--max-failure-rate が範囲外である",
+                "0 以上 1 以下の割合を指定すること",
+            )
+
+    def record(self, success: bool) -> None:
+        self.completed += 1
+        self.failed += int(not success)
+        if not self.exceeded and self.failed / self.completed > self.maximum:
+            self.exceeded = True
+            log.error(
+                "失敗割合が上限を超えたため新規投入を止める（%d/%d、上限 %g）",
+                self.failed,
+                self.completed,
+                self.maximum,
+                extra={"code": ErrorCode.FAILURE_RATE_EXCEEDED},
+            )
+
+    def stopped(self) -> bool:
+        return self.exceeded
 
 
 # --------------------------------------------------------------------------
@@ -138,7 +162,7 @@ def run_prep_ligands(
         fmt: ``pdbqt``（Vina 用、1化合物1ファイル）か ``sdf``（Uni-Dock2 用、1ファイル）。
         idcol: ID 列の列名。
         seed: 3次元座標生成のシード。指定すると結果が再現する（§4.4 項目9）。
-        max_failure_rate: この割合を超えて失敗したら上限超過として記録する。
+        max_failure_rate: この割合を超えて失敗したら次の化合物を処理しない。
         dry_run: 実行せずに予定を返す。
     """
     if fmt not in ("pdbqt", "sdf"):
@@ -148,6 +172,8 @@ def run_prep_ligands(
             "--format には pdbqt か sdf を指定すること",
         )
 
+    validate_seed(seed)
+    limit = FailureLimit(max_failure_rate)
     library = read_library(libpath, idcol=idcol)
     target = Path(outdir)
 
@@ -171,42 +197,55 @@ def run_prep_ligands(
             exit_code=ExitCode.OK,
         )
 
-    compounds = list(zip(library.ids, library.smiles, strict=True))
-    result: LigandPreparationResult = remove_error_compounds(compounds, embed_seed=seed)
+    failures: list[dict[str, str]] = []
+    paths: dict[str, str] = {}
+    sdf_path = target / "ligands.sdf"
+    target.mkdir(parents=True, exist_ok=True)
+    # SDF は正常分だけを1ファイルにまとめ、途中停止の場合も原子的に公開する。
+    with atomic_write(sdf_path) if fmt == "sdf" else nullcontext() as handle:
+        for cid, smiles in zip(library.ids, library.smiles, strict=True):
+            ligand = prepare_one(cid, smiles, embed_seed=seed)
+            failure: DroppedCompound | None = None
+            if isinstance(ligand, DroppedCompound):
+                failure = ligand
+            elif handle is not None:
+                try:
+                    text = sdf_record(ligand)
+                except Exception as exc:
+                    failure = DroppedCompound(cid, smiles, DropReason.SDF_FAILED, str(exc))
+                else:
+                    handle.write(text)
+            else:
+                files = write_pdbqt_files([ligand], target)
+                if files.failed:
+                    failure = files.failed[0]
+                else:
+                    paths[cid] = str(files.paths[cid])
+            if failure is not None:
+                failures.append(failure.to_dict())
+            limit.record(failure is None)
+            if limit.exceeded:
+                break
 
-    failures: list[dict[str, str]] = [item.to_dict() for item in result.dropped]
-    outputs: dict[str, Any] = {}
-
-    if fmt == "sdf":
-        target.mkdir(parents=True, exist_ok=True)
-        sdf_path = target / "ligands.sdf"
-        written = write_sdf(str(sdf_path), result.prepared)
-        outputs = {"sdf": str(sdf_path), "n_molecules": written}
-    else:
-        files = write_pdbqt_files(result.prepared, target)
-        failures.extend(item.to_dict() for item in files.failed)
-        outputs = {
-            "directory": str(target),
-            "n_files": len(files),
-            # ID からファイルへの対応。結果を化合物に戻す鍵になる
-            "paths": {cid: str(path) for cid, path in files.paths.items()},
-        }
-
-    n_total = len(library)
-    n_failed = len(failures)
+    prepared = limit.completed - limit.failed
+    outputs: dict[str, Any] = (
+        {"sdf": str(sdf_path), "n_molecules": prepared}
+        if fmt == "sdf"
+        else {"directory": str(target), "n_files": len(paths), "paths": paths}
+    )
     return CommandResult(
         output_dir=str(target),
         payload={
-            "n_input": n_total,
-            "n_prepared": n_total - n_failed,
-            "n_failed": n_failed,
+            "n_input": len(library),
+            "n_prepared": prepared,
+            "n_failed": limit.failed,
+            "n_unprocessed": len(library) - limit.completed,
+            "failure_rate_exceeded": limit.exceeded,
             "failed": failures,
             "failed_by_reason": _count_by_reason(failures),
             "output": outputs,
         },
-        exit_code=_exit_code_for_failures(
-            n_total=n_total, n_failed=n_failed, max_failure_rate=max_failure_rate
-        ),
+        exit_code=ExitCode.PARTIAL if failures else ExitCode.OK,
     )
 
 

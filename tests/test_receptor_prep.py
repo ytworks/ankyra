@@ -86,6 +86,39 @@ def test_no_unidock2_is_an_environment_error(
     assert caught.value.exit_code == 4
 
 
+def test_receptor_cache_distinguishes_tool_and_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """実行ファイルのパスが同じでも、変換ツール名か版が変われば再生成する。"""
+    from ankyra.prep import receptor
+
+    cache = PrepCache(tmp_path / "cache")
+    conversions = 0
+
+    def run_tool(command: list[str], *, cwd: Path, **_: object) -> str:
+        nonlocal conversions
+        conversions += 1
+        assert command[0] == "/bin/converter"
+        (cwd / "receptor.pdbqt").write_text(str(conversions), encoding="utf-8")
+        return ""
+
+    def convert(tool: str, version: str) -> Path:
+        monkeypatch.setattr(receptor, "receptor_tool", lambda fmt: (tool, "/bin/converter"))
+        monkeypatch.setattr(receptor, "_tool_version", lambda name, path: version)
+        first = prepare_receptor(RECEPTOR, fmt="pdbqt", cache=cache)
+        assert not first.from_cache
+        assert first.tool == tool
+        second = prepare_receptor(RECEPTOR, fmt="pdbqt", cache=cache)
+        assert second.from_cache
+        assert second.path == first.path
+        return first.path
+
+    monkeypatch.setattr(receptor, "_run_tool", run_tool)
+    paths = [convert("meeko", "1"), convert("meeko", "2"), convert("openbabel", "2")]
+    assert conversions == 3
+    assert [path.read_text(encoding="utf-8") for path in paths] == ["1", "2", "3"]
+
+
 # --------------------------------------------------------------------------
 # 実際の変換（道具がある環境でのみ）
 # --------------------------------------------------------------------------

@@ -72,6 +72,57 @@ def test_reference_must_hold_exactly_one_molecule(tmp_path: Path) -> None:
     assert "2 個" in caught.value.message
 
 
+@pytest.mark.parametrize("broken_first", [True, False])
+def test_reference_rejects_broken_record_next_to_valid_one(
+    tmp_path: Path, broken_first: bool
+) -> None:
+    path = tmp_path / "mixed.sdf"
+    valid = REFERENCE.read_bytes()
+    broken = b"broken\n$$$$\n"
+    path.write_bytes(broken + valid if broken_first else valid + broken)
+    with pytest.raises(InputError) as caught:
+        load_reference(path)
+    assert caught.value.code == ErrorCode.INVALID_REFERENCE_SDF
+
+
+def test_reference_accepts_planar_3d_aromatic_ring(tmp_path: Path) -> None:
+    """結合部位の平面分子は Z が全て 0 でも 3D のポーズになり得る。"""
+    from rdkit import Chem
+    from rdkit.Chem import rdDepictor
+
+    mol = Chem.MolFromSmiles("c1ccccc1")
+    rdDepictor.Compute2DCoords(mol)
+    mol.GetConformer().Set3D(True)
+    path = tmp_path / "planar.sdf"
+    with Chem.SDWriter(str(path)) as writer:
+        writer.write(mol)
+    reference = load_reference(path)
+    assert reference.n_heavy_atoms == 6
+    assert (reference.mol.GetConformer().GetPositions()[:, 2] == 0).all()
+
+
+def test_reference_rejects_rotated_2d_ring(tmp_path: Path) -> None:
+    """2D の図を XZ 平面に回転すると、RDKit は読み込み時に 3D と再判定する。"""
+    from rdkit import Chem
+    from rdkit.Chem import rdDepictor
+
+    mol = Chem.MolFromSmiles("c1ccccc1")
+    rdDepictor.Compute2DCoords(mol)
+    conformer = mol.GetConformer()
+    for index, (x, y, _) in enumerate(conformer.GetPositions()):
+        conformer.SetAtomPosition(index, (x, 0.0, y))
+    conformer.Set3D(False)
+    path = tmp_path / "rotated.sdf"
+    with Chem.SDWriter(str(path)) as writer:
+        writer.write(mol)
+    assert path.read_bytes().splitlines()[1][20:22] == b"2D"
+    assert (conformer.GetPositions()[:, 2] != 0).any()
+    with pytest.raises(InputError) as caught:
+        load_reference(path)
+    assert caught.value.code == ErrorCode.INVALID_REFERENCE_SDF
+    assert "2D" in caught.value.message
+
+
 def test_reference_outside_the_box_is_rejected() -> None:
     """ボックスの外にある参照化合物は実行前にエラーにする。"""
     far = Box(center=(999.0, 999.0, 999.0), size=(10.0, 10.0, 10.0))

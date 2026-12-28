@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Final
 
@@ -78,24 +79,43 @@ def load_reference(path: str | Path, *, box: Box | None = None) -> ReferenceMole
             "--template-sdf に実在する SDF のパスを与えること",
         )
 
-    supplier = Chem.SDMolSupplier(str(file_path), removeHs=False)
-    molecules = [mol for mol in supplier if mol is not None]
-    n_entries = len(list(Chem.SDMolSupplier(str(file_path), removeHs=False)))
+    try:
+        # RDKit が短い壊れたレコードを読み飛ばしても見逃さないよう、区切りの後も調べる。
+        record = BytesIO()
+        with file_path.open("rb") as source:
+            for index, line in enumerate(source):
+                # Molfile の2行目、21〜22桁。Z が非ゼロだと RDKit は 2D も 3D に補正する。
+                if index == 1 and line[20:22].upper() == b"2D":
+                    raise InputError(
+                        ErrorCode.INVALID_REFERENCE_SDF,
+                        f"参照化合物の SDF に 2D と指定されている: {file_path}",
+                        "結合部位での3次元のポーズを持つ SDF を指定すること",
+                    )
+                record.write(line)
+                if line.rstrip() == b"$$$$":
+                    break
+            if any(line.strip() for line in source):
+                raise InputError(
+                    ErrorCode.INVALID_REFERENCE_SDF,
+                    f"参照化合物の SDF にレコードが 2 個以上ある: {file_path}",
+                    "参照化合物は1分子だけの SDF にすること。壊れたレコードも除くこと",
+                )
+        record.seek(0)
+        mol = next(Chem.ForwardSDMolSupplier(record, removeHs=False), None)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise InputError(
+            ErrorCode.INVALID_REFERENCE_SDF,
+            f"SDF を読めない: {file_path}",
+            "3次元座標つきの1分子の SDF を指定すること",
+        ) from exc
 
-    if not molecules:
+    if mol is None:
         raise InputError(
             ErrorCode.INVALID_REFERENCE_SDF,
             f"参照化合物の SDF から分子を読めなかった: {file_path}",
             "RDKit が読める SDF にすること（3次元座標つきの1分子）",
         )
-    if n_entries != 1:
-        raise InputError(
-            ErrorCode.INVALID_REFERENCE_SDF,
-            f"参照化合物の SDF に分子が {n_entries} 個ある（1個だけにすること）: {file_path}",
-            "参照化合物は1分子だけの SDF にすること。重ね合わせる相手が一意に決まらない",
-        )
 
-    mol = molecules[0]
     if mol.GetNumConformers() == 0:
         raise InputError(
             ErrorCode.INVALID_REFERENCE_SDF,
@@ -106,24 +126,21 @@ def load_reference(path: str | Path, *, box: Box | None = None) -> ReferenceMole
     conformer = mol.GetConformer()
     positions = conformer.GetPositions()
 
-    # **座標ブロックがあることだけでは足りない。** SDF は 2D 構造でも座標を持つ
-    # （z が全て 0 になる）。平坦な構造を参照にすると、重ね合わせる位置が
-    # 受容体の座標系と無関係になる。
-    if len(positions) > 1:
-        spread = positions.max(axis=0) - positions.min(axis=0)
-        if float(spread[2]) < 1e-6:
-            raise InputError(
-                ErrorCode.INVALID_REFERENCE_SDF,
-                f"参照化合物が平坦である（z 方向の広がりが 0）: {file_path}",
-                "2次元の構造ではなく、3次元座標を持つ SDF にすること。"
-                "結合部位での実際のポーズ（結晶構造や既知のドッキング結果）を使うこと",
-            )
-        if float(spread.max()) < 1e-6:
-            raise InputError(
-                ErrorCode.INVALID_REFERENCE_SDF,
-                f"参照化合物の全原子が同じ位置にある: {file_path}",
-                "3次元座標を持つ正しい SDF にすること",
-            )
+    # 平面分子の正しい3Dポーズも受け付ける。軸方向の広がりでは次元を判定できない。
+    import numpy as np
+
+    if not conformer.Is3D() or not np.isfinite(positions).all() or not len(positions):
+        raise InputError(
+            ErrorCode.INVALID_REFERENCE_SDF,
+            f"参照化合物に有効な3次元座標が無い: {file_path}",
+            "3次元のポーズを持つ SDF を指定すること",
+        )
+    if len(positions) > 1 and np.linalg.norm(positions - positions[0], axis=1).max() < 1e-6:
+        raise InputError(
+            ErrorCode.INVALID_REFERENCE_SDF,
+            f"参照化合物の全原子が同じ位置にある: {file_path}",
+            "3次元座標を持つ正しい SDF にすること",
+        )
     heavy = Chem.RemoveHs(mol).GetNumAtoms()
     centroid = (
         float(positions[:, 0].mean()),

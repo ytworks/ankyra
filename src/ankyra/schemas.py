@@ -156,6 +156,8 @@ class PrepLigandsResult(ResultModel):
     """``ankyra prep ligands`` の出力。"""
 
     n_input: int
+    failure_rate_exceeded: bool
+    n_unprocessed: int
     n_prepared: int
     n_failed: int
     failed: list[FailedCompound]

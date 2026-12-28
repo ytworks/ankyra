@@ -46,6 +46,7 @@ class DropReason:
     EMBED_FAILED: Final = "embed_failed"
     EXCEPTION: Final = "exception"
     PDBQT_FAILED: Final = "pdbqt_failed"
+    SDF_FAILED: Final = "sdf_failed"
 
 
 @dataclass(frozen=True)
@@ -125,6 +126,9 @@ def prepare_one(
             （未シード＝実行ごとに結果が変わりうる）。``--seed`` が指定されたときに
             値を渡す（PLAN.md §4.4 項目9）。ゴールデンテストは必ず値を渡す。
     """
+    from ankyra.config import validate_seed
+
+    validate_seed(embed_seed)
     from rdkit import Chem, rdBase
 
     # ``AllChem.EmbedMolecule`` と ``AllChem.MMFFOptimizeMolecule`` は、それぞれ
@@ -365,7 +369,7 @@ def write_sdf_files(ligands: Iterable[PreparedLigand], outdir: str | Path) -> Li
                 DroppedCompound(
                     id=ligand.id,
                     smiles=ligand.smiles,
-                    reason=DropReason.PDBQT_FAILED,
+                    reason=DropReason.SDF_FAILED,
                     detail=f"SDF を書けなかった: {type(exc).__name__}: {exc}",
                 )
             )
@@ -381,6 +385,14 @@ def write_sdf_files(ligands: Iterable[PreparedLigand], outdir: str | Path) -> Li
     return LigandFiles(paths=paths, failed=failed)
 
 
+def sdf_record(ligand: PreparedLigand) -> str:
+    """1件ずつ変換して、部分失敗時に壊れたレコードを出力しない。"""
+    from rdkit import Chem
+
+    ligand.mol.SetProp("_Name", ligand.id)
+    return str(Chem.SDWriter.GetText(ligand.mol))
+
+
 def write_sdf(path: str, ligands: Iterable[PreparedLigand]) -> int:
     """前処理済みの化合物を1つの SDF に書く（Uni-Dock2 の入力形式）。
 
@@ -390,22 +402,11 @@ def write_sdf(path: str, ligands: Iterable[PreparedLigand]) -> int:
     Returns:
         書いた分子の数。
     """
-    from rdkit import Chem
-
-    from ankyra.io.atomic import atomic_write
-
     count = 0
     with atomic_write(path, newline="\n") as handle:
-        writer = Chem.SDWriter(handle)
-        try:
-            for ligand in ligands:
-                ligand.mol.SetProp("_Name", ligand.id)
-                writer.write(ligand.mol)
-                count += 1
-        finally:
-            writer.flush()
-            # SDWriter.close() は handle も閉じるので呼ばない。
-            # atomic_write が fsync と差し替えを行う。
+        for ligand in ligands:
+            handle.write(sdf_record(ligand))
+            count += 1
     return count
 
 
