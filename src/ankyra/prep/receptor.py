@@ -69,6 +69,12 @@ class PreparedReceptor:
         }
 
 
+_PDB_HINT = (
+    "PDB の欠損・非標準残基を確認し、必要に応じて構造の修正や水素付加を行うか、"
+    "準備済みの受容体を指定すること"
+)
+
+
 def _run_tool(command: list[str], *, timeout_s: float, what: str, cwd: Path | None = None) -> str:
     """外部コマンドを走らせる。失敗したら理由つきで投げる。
 
@@ -103,7 +109,7 @@ def _run_tool(command: list[str], *, timeout_s: float, what: str, cwd: Path | No
         raise AnkyraError(
             ErrorCode.RECEPTOR_PREPARATION_FAILED,
             f"{what} が失敗した（終了コード {completed.returncode}）",
-            "受容体の PDB が壊れていないか確認すること。詳細は details の出力を見ること",
+            _PDB_HINT,
             details={"command": command, "output": output[-4000:]},
         )
     return output
@@ -170,7 +176,7 @@ def _convert(
         raise AnkyraError(
             ErrorCode.RECEPTOR_PREPARATION_FAILED,
             f"{tool} が {fmt.upper()} を出力しなかった: {produced}",
-            "受容体の PDB が読めるか、欠損残基が無いか確認すること",
+            _PDB_HINT,
         )
     return produced
 

@@ -31,6 +31,7 @@ from typing import Any, Final, Literal
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from ankyra import PROGRAM_NAME, __version__
+from ankyra.errors import UNIDOCK2_INSTALL_HINT
 
 #: 外部コマンドの ``--version`` を待つ上限（秒）。環境検査で固まらせない。
 VERSION_TIMEOUT_S: Final[float] = 15.0
@@ -204,24 +205,20 @@ def check_vina() -> Check:
 def check_unidock2() -> tuple[Check, Check]:
     """``unidock2`` と ``ud2`` の有無と版。"""
     path = shutil.which("unidock2")
-    install_hint = (
-        "micromamba create -n ud2 -c http://quetz.dp.tech:8088/get/baymax -c conda-forge "
-        "'unidock2=0.6.3=cuda13_py310_2' python=3.10 （Python 3.10 固定・要 NVIDIA GPU）"
-    )
     if path is None:
         missing = Check(
             name="unidock2",
             status="missing",
             requirement="unidock2",
             detail="unidock2 が PATH に無い",
-            hint=install_hint,
+            hint=UNIDOCK2_INSTALL_HINT,
         )
         return missing, Check(
             name="ud2",
             status="missing",
             requirement="unidock2",
             detail="unidock2 が無いため ud2 も見つからない",
-            hint=install_hint,
+            hint=UNIDOCK2_INSTALL_HINT,
         )
 
     code, output = _run([path, "--version"])
@@ -240,7 +237,7 @@ def check_unidock2() -> tuple[Check, Check]:
         version=version,
         path=path,
         output=output,
-        hint=None if code == 0 else install_hint,
+        hint=None if code == 0 else UNIDOCK2_INSTALL_HINT,
     )
 
     ud2_path = find_ud2_binary(path)
@@ -250,7 +247,7 @@ def check_unidock2() -> tuple[Check, Check]:
             status="missing",
             requirement="unidock2",
             detail="計算本体 ud2 が見つからない",
-            hint=install_hint,
+            hint=UNIDOCK2_INSTALL_HINT,
         )
     else:
         ud2_code, ud2_output = _run([str(ud2_path), "--version"])
@@ -267,7 +264,7 @@ def check_unidock2() -> tuple[Check, Check]:
             version=ud2_version,
             path=str(ud2_path),
             output=ud2_output,
-            hint=None if ud2_code == 0 else install_hint,
+            hint=None if ud2_code == 0 else UNIDOCK2_INSTALL_HINT,
         )
     return engine_check, ud2_check
 
@@ -298,7 +295,7 @@ def check_ligand_preparation() -> list[Check]:
                 "ok" if meeko_ok else ("error" if meeko_import_failure is not None else "missing")
             ),
             # 個々の道具は任意扱いにする。「配位子を PDBQT にできるか」は
-            # 下の ligand_prep でまとめて判定する（どちらか一方あれば足りる）。
+            # 下の ligand_prep でまとめて判定する。
             requirement="optional",
             detail=(
                 "配位子・受容体の PDBQT 化に使う（第一選択）。import できることも確認した"
@@ -306,7 +303,7 @@ def check_ligand_preparation() -> list[Check]:
                 else (
                     f"Meeko {meeko_version} は入っているが import できない"
                     if meeko_import_failure is not None
-                    else "Meeko が無い。Open Babel にフォールバックする"
+                    else "Meeko が無い。Open Babel は受容体の変換にのみ使える"
                 )
             ),
             output=meeko_import_failure,
@@ -344,7 +341,7 @@ def check_ligand_preparation() -> list[Check]:
                 name="openbabel",
                 status="ok" if obabel_ok else "error",
                 requirement="optional",
-                detail="Meeko が使えないときのフォールバック",
+                detail="Meeko の受容体変換コマンドが無いときに受容体のみ変換する",
                 version=output.split()[-1] if obabel_ok and output else None,
                 path=obabel,
                 output=output or None,
@@ -377,18 +374,30 @@ def check_ligand_preparation() -> list[Check]:
     from ankyra.prep.receptor import receptor_tool
 
     converter = receptor_tool("pdbqt")
-    if converter and converter[0] == "openbabel" and not obabel_ok:
-        converter = None
+    if converter is None:
+        status: Status = "missing"
+        detail = "受容体の PDBQT 変換コマンドが無い"
+        hint: str | None = "mk_prepare_receptor.py または obabel を PATH に入れること"
+    elif converter[0] == "meeko" and not meeko_ok:
+        status = "error"
+        detail = "受容体変換コマンドはあるが Meeko を読み込めない"
+        hint = "変換コマンドと同じ環境で meeko と gemmi の導入状況を確認すること"
+    elif converter[0] == "openbabel" and not obabel_ok:
+        status = "error"
+        detail = "受容体変換用の Open Babel を実行できない"
+        hint = "obabel -V が成功するように Open Babel の導入状況を確認すること"
+    else:
+        status = "ok"
+        detail = f"受容体の PDBQT 化（{converter[0]}）"
+        hint = None
     checks.append(
         Check(
             name="prepare_receptor",
             requirement="vina",
-            status="ok" if converter else "missing",
-            detail=f"受容体の PDBQT 化（{converter[0]}）"
-            if converter
-            else "受容体の PDBQT 変換コマンドが無い",
+            status=status,
+            detail=detail,
             path=converter[1] if converter else None,
-            hint=None if converter else "mk_prepare_receptor.py または obabel を PATH に入れること",
+            hint=hint,
         )
     )
     return checks

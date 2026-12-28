@@ -15,6 +15,11 @@ import sys
 from enum import IntEnum
 from typing import IO, Any, Final
 
+UNIDOCK2_INSTALL_HINT: Final = (
+    "SHA-256 照合済みのパッケージを使う GPU イメージをリポジトリ直下でビルドして使うこと"
+    "（docker build -f docker/Dockerfile --target gpu -t ankyra:gpu .）"
+)
+
 
 class ExitCode(IntEnum):
     """終了コード。値を変えてはいけない（AIエージェントが分岐に使う）。"""

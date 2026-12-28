@@ -167,6 +167,9 @@ uv run ankyra doctor --json
 ```
 
 Vina 用に化合物を PDBQT にする Meeko は、Python の依存として一緒に入る。
+受容体の生 PDB は欠損原子や非標準残基を確認する。Meeko が水素を補える場合もある。
+変換に失敗したら構造を修正し、必要に応じて水素を加えるか、準備済みの PDBQT を渡す。
+Ankyra は PDBFixer による自動修復を行わない。
 
 Uni-Dock2 は Python 3.10 の専用環境で外部コマンドとして動く。検証済みの環境があれば、
 その `bin` を `PATH` の末尾に足して `unidock2 --version` を確認する。新たに導入する場合は
