@@ -204,14 +204,21 @@ Options shared by most commands:
 | `--dry-run` | Show the resolved settings, the planned commands and an estimate without running anything |
 | `--resume` | (`dock`, `al`) Skip work that is already finished in the output directory |
 
-`dock` and `prep ligands` check `--max-failure-rate` (default 1.0) after
+`dock`, `al` and `prep ligands` check `--max-failure-rate` (default 1.0) after
 `--failure-rate-min-samples` newly completed compounds (default 20). A limit of 0 stops
 on the first failure. When the rate exceeds the limit, Ankyra stops submitting work,
 collects in-flight results and exits with code 3. The JSON fields `failure_rate_exceeded`
 and `n_unprocessed` also cover runs shorter than the minimum sample count.
 
+`al` counts new results across cycles, including failures after selection. It excludes
+reused results and rows rejected before selection. If `stopped_cycle` is set,
+`n_unprocessed` counts unfinished compounds in that cycle. Run with `--resume` to
+reuse completed results and finish the cycle before training. You can change both limits.
+
 If `dock` or `al` finds existing progress, it exits with code 2. Use `--resume` to continue,
 choose a new output directory, or explicitly reset that command’s progress with `--force`.
+Only one run can write to the same output directory at a time. If a fresh run exits
+with code 4 before recording any results, fix the environment and retry the same command.
 Use `dock --resume --dry-run` to check the remaining count without changing any files.
 With a raw PDB, counts are provisional until the real run verifies the converted receptor.
 

@@ -68,20 +68,29 @@
 - **スネークケースとケバブケースの両方を受け付ける**（`--log-format` と `--log_format` は同じ）。
 - **省略形は受け付けない。** `--js` は `--json` の略として通らない。機械が使うので曖昧さを残さない。
 
-### 1.6 `--max-failure-rate`（`prep ligands` と `dock`）
+### 1.6 `--max-failure-rate`（`prep ligands`、`dock`、`al`）
 
-0 以上 1 以下の割合を指定する。既定は 1.0 で、全件処理を試みる。`al` は対象外。
+0 以上 1 以下の割合を指定する。既定は 1.0 で、全件処理を試みる。
 
 - 今回の確定件数が `--failure-rate-min-samples`（1以上の整数、既定20）に達してから、
   失敗率が上限を**超えた時点**で新規投入を止める。上限0なら最初の失敗で停止する。
   件数に達しないまま処理が終わった場合も、最終的な割合を `failure_rate_exceeded` に反映する。
   前処理の失敗も数える。`--resume` で再利用した結果は分母と分子の両方から除く。
-- `dock` は空いたワーカや GPU ごとに次の入力を準備し、GPU の自動調整を継続する。
+- `dock` と `al` は空いたワーカや GPU ごとに次の入力を準備し、GPU の自動調整を継続する。
   停止後は実行中の結果を回収し、完了した分だけをファイルに書いて終了コード3を返す。
   先読みしただけの化合物や未投入の再試行は未処理件数に含める。
-  `dock` は `progress.jsonl` を使って未処理分を再開できる。
+  `dock` は `progress.jsonl`、`al` は `al_state.json` と `docking_progress.jsonl` で再開する。
+- `al` は起動ごとに、全サイクルを通じて新たに確定した ID を1回ずつ数える。選択後の
+  3D生成・共通骨格・形式変換の失敗も含む。選択前に特徴量を作れなかった行は
+  `failed` に残すが、失敗率には含めない。`--restart-path` の既存スコアも判定から除く。
 - JSON の `failure_rate_exceeded` は上限超過の有無、`n_unprocessed` は未処理件数を示す。
   上限以下でも、失敗が1件以上あれば終了コードは3になる。
+
+**初回の環境エラーと同時実行**　`dock` と `al` は、同じ出力先への同時書き込みを
+終了コード2で拒否する。`--force` や `--resume` でも実行中の進捗は置き換えない。
+新規実行が環境不足（終了コード4）で止まり、まだ1件も進捗を記録していない場合は、
+今回作成した空の進捗と未変更の初期状態だけを片付ける。環境を直したら同じ引数で再実行できる。
+以前からある空ファイル、割り込みで残った状態、外部で変更されたファイルは保護する。
 
 ### 1.7 `--dry-run`（`dock` と `al`）
 
@@ -89,6 +98,8 @@
 `n_targets`、予定コマンド例 `planned_commands`、所要時間の概算 `estimated_seconds` を返す。
 出力先、ログ、キャッシュや実行記録は作らない。エンジンを起動せず、能動学習の
 フィンガープリント計算や乱数の消費も行わない。`al` の件数は前処理で除外される前の値。
+`al --resume --dry-run` は中断したサイクルで確定済みの ID を `n_targets`、`n_first_cycle`、
+所要時間の見積もりから除く。履歴は読み取り専用で参照し、変換済み受容体との一致は本実行で確認する。
 
 概算はドッキング部分だけを対象にする。Uni-Dock2 では GPU 枚数、バッチサイズ、
 探索条件に対応する実測値がないと `estimated_seconds` が `null` になる。理由は
@@ -326,6 +337,9 @@ GPU のメモリ使用量を直接制限する機能はない。`--batch-size` �
 一時的な上限や受容体エラーではキャッシュを更新しない。同じ GPU モデル・容量・探索モード・
 重原子数区分・エンジン版で実際にメモリ不足が起きた場合は縮小後の最小値を優先する。
 それ以外は成功して拡大した値だけを保存する。`--no-cache` でも実行中の調整は継続する。
+`--max-failure-rate` が 1 未満のときは、投入する区分の件数がその GPU の推奨値に
+達するまで先読みする。全区分の未投入件数が推奨値の4倍に達した場合や入力末尾では
+少ない件数でも投入する。部分バッチの成功だけでは推奨値を増やさない。
 `SIGINT`、`SIGTERM` 時は実行中の子プロセスも停止する。
 
 `--core-atom-mapping` は化合物 ID をキーとする辞書か、`--libpath` の行順に対応する
@@ -448,6 +462,7 @@ ankyra al --libpath FILE --pdb FILE
           [--workers N] [--cpu-per-worker N] [--num-modes N]
           [--gpus SPEC] [--batch-size auto|N] [--max-batch-size N] [--vram-fraction R]
           [--template-sdf FILE] [--core-atom-mapping FILE] [--min-core-atoms N]
+          [--max-failure-rate R] [--failure-rate-min-samples N]
           [--cache-dir DIR] [--no-cache] [--seed N] [--resume | --force] [--dry-run] [--json]
 ```
 
@@ -458,8 +473,9 @@ ankyra al --libpath FILE --pdb FILE
 | `--initial-libpath` | なし | 初期化合物リスト。**1サイクル目に必ずドッキングする** |
 | `--restart-path` | `Skip` | 既にドッキング済みのCSV。`Skip` で無効 |
 | `--n-repeat` | Vina 8、Uni-Dock2 512 | `dock` の `--exhaustiveness` に対応する |
-| `--sample-num` | 100 | 1サイクルあたりのドッキング化合物数 |
-| `--max-iter` | 10 | 最大サイクル数 |
+| `--sample-num` | 100 | 1サイクルあたりのドッキング化合物数（0以上の整数） |
+| `--max-iter` | 10 | 最大サイクル数（0以上の整数） |
+| `--max-failure-rate` / `--failure-rate-min-samples` | 1.0 / 20 | 失敗率の上限と判定を始める確定件数（§1.6） |
 | `--max-score-cutoff` / `--min-score-cutoff` | 0.0 / -20.0 | 学習に使うスコアの範囲（両端を含めない） |
 | `--degrees` / `--nbits` | 2 / 2048 | フィンガープリントの半径とビット幅 |
 | `--sf-name` | `vina` | エンジン名。`unidock` は `unidock2` の別名 |
@@ -523,6 +539,25 @@ ankyra al --libpath FILE --pdb FILE
 （**平方根を取らない**）。数値を変えてはいけないのでラベルの誤りは直さず、
 正しい平方根の値は `RMSE_corrected` という別の行として足している。
 
+#### 失敗率による中断
+
+上限を超えたら、現在のサイクルの学習・CSV出力・モデル保存には進まない。
+選択前のチェックポイントを保ち、確定済みの結果を `docking_progress.jsonl` に残す。
+`--resume` では失敗率の上限と判定開始件数を変更できる。
+
+| JSON 項目 | 意味 |
+|---|---|
+| `failure_rate_exceeded` | 今回の上限超過。最小件数未満で完走した場合は最終比率を使う |
+| `stopped_cycle` | 中断したサイクル番号（1始まり）。完走時は `null` |
+| `n_unprocessed` | 中断したサイクルの対象のうち未確定の件数。初回は初期リストも対象。完走時は0 |
+| `n_undocked` | 今後の選択候補も含め、まだ結果が確定していない件数 |
+| `n_cycles` / `cycles` | 今回完了したサイクルだけを集計 |
+
+実行中の結果をすべて回収した時点で `n_unprocessed` が0でも、学習前に中断した場合は
+`stopped_cycle` に番号が入る。`--resume` でそのサイクルの学習を続けられる。
+`n_docked`、`n_scored`、`n_failed`、`failed` は中断時までの確定結果と過去の結果を含む。
+再開後に新たな失敗がなくても、過去の失敗があれば終了コードは3になる。
+
 #### `--resume`（再開）
 
 `al_state.json` または `docking_progress.jsonl` がある場合は、`--resume` で再開するか、
@@ -537,6 +572,7 @@ ankyra al --libpath FILE --pdb FILE
   フィンガープリントは SMILES から復元する。
 - `--max-iter` は増やせる。結果に影響する設定（探索の強さ、ポーズ数、`--is-dump`、
   `--min-core-atoms` など）と入力ファイルの内容を照合する。
+  途中まで結果を記録したサイクルより小さい `--max-iter` を指定すると終了コード2で止まる。
 - `al_state.json` がなければ `resume_state_missing`、旧形式や設定の不一致は
   `resume_config_mismatch` で終了する（いずれも終了コード2）。
   旧形式の結果を引き継ぐには以前の版を使う。新規実行には別の出力先を指定する。

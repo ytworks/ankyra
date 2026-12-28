@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -312,6 +312,19 @@ def _initial_state(groups: LibraryGroups, featurizer: Featurizer) -> ALState:
     )
 
 
+def _partial_count(outdir: Path, ids: Iterable[str], *, cycle: int, max_iter: int) -> int:
+    """再開予定と実行回数の検査用に、選択前の一覧と重なる確定分だけを読む。"""
+    history = load_progress(outdir / AL_DOCKING_PROGRESS, repair_tail=False)
+    count = sum(cid in history for cid in ids)
+    if count and max_iter <= cycle:
+        raise UsageError(
+            ErrorCode.RESUME_CONFIG_MISMATCH,
+            f"中断したサイクル {cycle + 1} に確定済みの結果が {count} 件ある",
+            f"--max-iter に {cycle + 1} 以上を指定し、--resume で続けること",
+        )
+    return count
+
+
 def run_al(
     *,
     libpath: str,
@@ -359,6 +372,13 @@ def run_al(
     """能動学習を回す。引数名は PLAN.md 3.2 の表のとおり。"""
     engine: EngineName = normalize_engine(sf_name)
     limit = FailureLimit(max_failure_rate, failure_rate_min_samples)
+    for name, value in (("sample-num", sample_num), ("max-iter", max_iter)):
+        if type(value) is not int or value < 0:
+            raise UsageError(
+                ErrorCode.INVALID_ARGUMENT,
+                f"--{name} が範囲外である",
+                "0 以上の整数を指定すること",
+            )
     outdir = Path(resultpath)
     check_progress_paths(
         state_path(outdir), outdir / AL_DOCKING_PROGRESS, resume=resume, force=force
@@ -457,10 +477,14 @@ def run_al(
     }
 
     if dry_run:
+        partial_count = 0
         if resume:
             saved = read_checkpoint(resultpath, settings=resume_values)
             cycle = int(saved["cycle"])
             n_targets = len(saved["undocked"])
+            partial_count = _partial_count(
+                outdir, (c["ID"] for c in saved["undocked"]), cycle=cycle, max_iter=max_iter
+            )
             initial_count = int(saved["n_initial_library"])
             restart_count = int(saved["n_restart"])
         else:
@@ -474,20 +498,27 @@ def run_al(
         cycles_left = max(0, max_iter - cycle)
         forced = initial_count if cycle == 0 and cycles_left else 0
         planned = min(n_targets, cycles_left * sample_num + forced)
+        first = min(planned, sample_num + forced)
+        if partial_count > first:
+            raise UsageError(
+                ErrorCode.RESUME_CONFIG_MISMATCH,
+                "未完のサイクルに選択件数を超える進捗がある",
+                "同じ実行の al_state.json と docking_progress.jsonl を指定すること",
+            )
         payload = _dry_run_payload(
             engine_name=engine,
             pdb=Path(pdb),
             box=box,
-            n_targets=n_targets,
+            n_targets=n_targets - partial_count,
             settings=settings,
-            estimate_count=planned,
+            estimate_count=planned - partial_count,
         )
         payload.update(
             {
                 "n_initial_library": initial_count,
                 "n_restart": restart_count,
                 "resumed_from_cycle": cycle if resume else None,
-                "n_first_cycle": min(planned, sample_num + forced),
+                "n_first_cycle": first - partial_count,
             }
         )
         return CommandResult(payload=payload, exit_code=ExitCode.OK)
@@ -502,6 +533,10 @@ def run_al(
         featurizer = Featurizer(radius=degrees, nbits=nbits)
         if resume:
             state = load_state(resultpath, settings=resume_values, featurize=featurizer)
+            if max_iter <= state.cycle:
+                _partial_count(
+                    outdir, (c["ID"] for c in state.undocked), cycle=state.cycle, max_iter=max_iter
+                )
         else:
             assert groups is not None
             seed_global(seed)

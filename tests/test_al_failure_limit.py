@@ -195,6 +195,12 @@ def test_repeated_stops_reuse_partial_history_and_count_only_new_results(
     assert len(calls) == 2 and progress_ids(out) == calls
     assert calls[0] == "I" and first.n_initial_library == 1
     assert first.failed[0].id == calls[1]
+    before = {p: p.stat().st_mtime_ns for p in out.iterdir()}
+    preview = io.StringIO()
+    assert main([*argv, "--resume", "--dry-run"], stdout=preview) == ExitCode.OK
+    plan = json.loads(preview.getvalue())
+    assert plan["n_targets"] == 5 and plan["n_first_cycle"] == 2
+    assert {p: p.stat().st_mtime_ns for p in out.iterdir()} == before
 
     # 今回は1件中1件失敗。前回の2件まで母数に入れると 2/3 で止まらない。
     second = partial_run(
@@ -231,6 +237,11 @@ def test_limit_accumulates_across_cycles_but_resumes_at_last_complete_cycle(
     assert len(calls) == 5 and progress_ids(out) == calls
     first = out / "docked_library_iter_1.csv"
     mtime = first.stat().st_mtime_ns
+    before = {p: p.stat().st_mtime_ns for p in out.iterdir()}
+    for extra in ([], ["--dry-run"]):
+        # 第2サイクルの失敗がある。第1サイクルまでを正常終了として返してはいけない。
+        assert main([*argv, "--resume", "--max-iter", "1", *extra]) == ExitCode.USAGE
+    assert {p: p.stat().st_mtime_ns for p in out.iterdir()} == before
 
     done = partial_run(argv, "--resume", "--max-failure-rate", "0")
     assert done.resumed_from_cycle == 1
@@ -267,6 +278,20 @@ def test_default_minimum_strict_threshold_and_final_ratio(
         assert result.stopped_cycle is None and result.n_cycles == 1
 
 
+def test_failure_on_last_compound_requires_resume_for_training(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    argv = al_args(tmp_path, count=2, sample=2)
+    calls = mock_vina(monkeypatch, {2})
+    stopped = partial_run(argv, "--max-failure-rate", "0")
+    assert_interrupted(stopped, tmp_path / "out", cycle=1, left=0)
+    assert stopped.n_undocked == 0 and stopped.n_scored == 1
+    resumed = partial_run(argv, "--resume", "--max-failure-rate", "0")
+    assert resumed.stopped_cycle is None and resumed.n_cycles == 1
+    assert not resumed.failure_rate_exceeded and resumed.engine_settings is None
+    assert len(calls) == 2
+
+
 def test_limit_options_are_validated_in_dry_run(tmp_path: Path) -> None:
     argv = [*al_args(tmp_path, count=2, sample=2), "--dry-run"]
 
@@ -285,6 +310,8 @@ def test_limit_options_are_validated_in_dry_run(tmp_path: Path) -> None:
         ("--max-failure-rate", "nan"),
         ("--max-failure-rate", "1.1"),
         ("--failure_rate_min_samples", "0"),
+        ("--sample-num", "-1"),
+        ("--max-iter", "-1"),
     ):
         assert main([*argv, flag, value], stdout=io.StringIO()) == ExitCode.USAGE
     assert not (tmp_path / "out").exists()

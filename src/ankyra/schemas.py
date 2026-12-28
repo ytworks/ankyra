@@ -239,6 +239,8 @@ def arguments_schema(parser: argparse.ArgumentParser, *, title: str) -> dict[str
             entry["type"] = [entry["type"], "null"]
             if dest == "failure_rate_min_samples":
                 entry["minimum"] = 1
+            if dest in ("sample_num", "max_iter"):
+                entry["minimum"] = 0
             if dest == "max_failure_rate":
                 entry.update(minimum=0, maximum=1)
             if dest in ("gpus", "batch_size"):
