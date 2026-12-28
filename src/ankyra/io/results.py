@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from ankyra.engines.base import DockOutcome, PoseScore
+from ankyra.errors import ErrorCode, UsageError
 from ankyra.io.atomic import atomic_write
 from ankyra.logging_setup import get_logger
 
@@ -134,13 +135,14 @@ class ProgressStamp:
     #: 場合を捕まえられない（ID も SMILES も同じままなので）。
     extra_by_id: dict[str, Any] = field(default_factory=dict)
 
-    def of(self, compound_id: str) -> dict[str, str]:
+    def of(self, compound_id: str) -> dict[str, str | int]:
         extra = self.extra_by_id.get(compound_id)
         payload = {
             "smiles": self.smiles_by_id.get(compound_id, ""),
             "extra": extra,
         }
         return {
+            "format": 2,
             "compound": _fingerprint(
                 json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
             ),
@@ -171,6 +173,7 @@ def _outcome_to_record(
         "intra": outcome.intra,
         "pose_path": outcome.pose_path,
         "error": outcome.error,
+        "failure_reason": outcome.failure_reason,
         "elapsed_s": outcome.elapsed_s,
         "poses": [
             {
@@ -200,8 +203,15 @@ def _record_to_outcome(record: dict[str, Any]) -> DockOutcome:
         intra=record.get("intra"),
         pose_path=record.get("pose_path"),
         error=record.get("error"),
+        failure_reason=record.get("failure_reason"),
         elapsed_s=record.get("elapsed_s"),
     )
+
+
+def reset_progress(path: str | Path) -> None:
+    """新規実行では、このコマンドの履歴だけを空のファイルと差し替える。"""
+    with atomic_write(path):
+        pass
 
 
 def append_progress(
@@ -221,7 +231,10 @@ def append_progress(
         for outcome in outcomes:
             handle.write(
                 json.dumps(
-                    _outcome_to_record(outcome, stamp=stamp), ensure_ascii=False, sort_keys=True
+                    _outcome_to_record(outcome, stamp=stamp),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    allow_nan=False,
                 )
                 + "\n"
             )
@@ -230,87 +243,97 @@ def append_progress(
     return written
 
 
+def _validate_record(record: Any) -> DockOutcome:
+    if (
+        not isinstance(record, dict)
+        or not isinstance(record.get("id"), str)
+        or "score" not in record
+    ):
+        raise ValueError("ID またはスコアが無い")
+    if not isinstance(record.get("poses", []), list):
+        raise ValueError("poses が一覧でない")
+    outcome = _record_to_outcome(record)
+    for value in (outcome.error, outcome.failure_reason, outcome.pose_path):
+        if value is not None and not isinstance(value, str):
+            raise ValueError("エラーまたはポーズのパスが文字列でない")
+    for number in (outcome.score, outcome.intra, outcome.elapsed_s):
+        if number is not None and not math.isfinite(number):
+            raise ValueError("有限でない数値")
+    for pose in outcome.poses:
+        if not math.isfinite(pose.affinity) or any(
+            v is not None and not math.isfinite(v) for v in vars(pose).values()
+        ):
+            raise ValueError("ポーズに有限でない数値")
+    return outcome
+
+
 def load_progress(
-    path: str | Path, *, stamp: ProgressStamp | None = None
+    path: str | Path, *, stamp: ProgressStamp | None = None, repair_tail: bool = True
 ) -> dict[str, DockOutcome]:
-    """追記された状態を読む。``ID`` から結果への対応を返す。
+    """今回の入力に対応する履歴を照合する。同一 ID は最後の結果を採用する。
 
-    **最後の行が途中で切れていたら、その行だけ捨てる。** 書いている最中に落ちた
-    場合にそうなる。ここで止まると再開できなくなるので、警告だけ出して続ける。
-    同じ ID が複数回あれば、後の行で上書きする（やり直した結果を優先する）。
-
-    ``stamp`` を渡すと、各行に書かれた入力の指紋と突き合わせる。**合わない行が
-    1つでもあれば、終了コード2で止める。** 黙って再計算したり、古いスコアを
-    返したりしない（どちらも呼び出し側が誤りに気づけない）。
-
-    Raises:
-        UsageError: 記録された入力が今回の入力と違う場合。
+    改行前に中断された末尾の JSON だけは無視する。次の追記と連結しないよう、
+    すべての検査が済んでから末尾を直す。dry-run は repair_tail=False で読む。
     """
     target = Path(path)
     if not target.is_file():
         return {}
 
     completed: dict[str, DockOutcome] = {}
-    broken = 0
-    changed_compounds: list[str] = []
-    changed_settings = False
-    missing_stamp = 0
-    with target.open(encoding="utf-8") as handle:
-        for line in handle:
-            stripped = line.strip()
-            if not stripped:
+    truncate_at: int | None = None
+    needs_newline = False
+    hint = "前回と同じ入力・設定で再開するか、--resume を外して別の --resultpath で実行すること"
+    with target.open("rb") as handle:
+        for lineno, line in enumerate(handle, 1):
+            if not line.strip():
                 continue
+            needs_newline = not line.endswith(b"\n")
             try:
-                record = json.loads(stripped)
-            except json.JSONDecodeError:
-                broken += 1
-                continue
-            if not isinstance(record, dict) or "id" not in record:
-                broken += 1
-                continue
-            outcome = _record_to_outcome(record)
+                record = json.loads(line.decode("utf-8"))
+                outcome = _validate_record(record)
+            except (TypeError, ValueError, OverflowError) as exc:
+                if needs_newline and isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+                    truncate_at = handle.tell() - len(line)
+                    log.warning("履歴の末尾が途切れているので %d 行目を無視する", lineno)
+                    break
+                raise UsageError(
+                    ErrorCode.RESUME_CONFIG_MISMATCH,
+                    f"履歴 {target} の {lineno} 行目が不正である（{exc}）",
+                    hint,
+                ) from exc
+
+            cid = outcome.compound_id
             if stamp is not None:
+                if cid not in stamp.smiles_by_id:
+                    continue
                 stored = record.get("input")
-                if not isinstance(stored, dict):
-                    missing_stamp += 1
+                expected = stamp.of(cid)
+                if not isinstance(stored, dict) or stored.get("format") != expected["format"]:
+                    raise UsageError(
+                        ErrorCode.RESUME_CONFIG_MISMATCH,
+                        f"以前の形式の履歴で、設定を検証できない（{target} の {lineno} 行目）",
+                        "以前の版で再開するか、--resume を外して新しい --resultpath で実行すること",
+                    )
+                elif stored.get("settings") != expected["settings"]:
+                    reason = "前回の計算と設定が違う"
+                elif stored.get("compound") != expected["compound"]:
+                    reason = f"同じ ID の化合物または原子対応が前回と違う（{cid}）"
                 else:
-                    expected = stamp.of(outcome.compound_id)
-                    if stored.get("settings") != expected["settings"]:
-                        changed_settings = True
-                    elif stored.get("compound") != expected["compound"]:
-                        changed_compounds.append(outcome.compound_id)
-            completed[outcome.compound_id] = outcome
+                    reason = ""
+                if reason:
+                    raise UsageError(
+                        ErrorCode.RESUME_CONFIG_MISMATCH,
+                        f"{reason}ので再開できない（{target} の {lineno} 行目）",
+                        hint,
+                    )
+            completed[cid] = outcome
 
-    if stamp is not None and (changed_settings or changed_compounds or missing_stamp):
-        from ankyra.errors import ErrorCode, UsageError
-
-        if changed_settings:
-            message = "前回の計算と設定が違うので再開できない（受容体・ボックス・エンジン・探索の強さ・シードのいずれか）"
-            hint = (
-                "同じ設定で再開するか、別の --resultpath で新しく始めること。"
-                "古いスコアをそのまま返すと、どの条件で計算した値なのか分からなくなる"
-            )
-        elif changed_compounds:
-            shown = " / ".join(changed_compounds[:10])
-            more = (
-                f"（ほか {len(changed_compounds) - 10} 件）" if len(changed_compounds) > 10 else ""
-            )
-            message = f"同じ ID の化合物が前回と違うので再開できない: {shown}{more}"
-            hint = (
-                "ID は結果を化合物に戻す鍵なので、中身を変えたら別の --resultpath を使うこと。"
-                "このまま再開すると別の化合物のスコアがその行に入る"
-            )
-        else:
-            message = f"入力の記録が無い行が {missing_stamp} 行ある（この版より前に書かれた状態）"
-            hint = "--resume を外して最初から走らせるか、別の --resultpath を使うこと"
-        raise UsageError(ErrorCode.CONFLICTING_ARGUMENTS, message, hint)
-
-    if broken:
-        log.warning(
-            "再開用の状態に読めない行が %d 行あったので捨てた（書き込み中に落ちた痕跡）",
-            broken,
-            extra={"broken_lines": broken},
-        )
+    if repair_tail and truncate_at is not None:
+        with target.open("r+b") as handle:
+            handle.truncate(truncate_at)
+    elif repair_tail and needs_newline:
+        with target.open("ab") as handle:
+            handle.write(b"\n")
     return completed
 
 
@@ -333,6 +356,7 @@ __all__ = [
     "ProgressStamp",
     "append_progress",
     "load_progress",
+    "reset_progress",
     "settings_fingerprint",
     "split_remaining",
     "write_dock_results",
