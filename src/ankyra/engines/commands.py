@@ -37,6 +37,7 @@ from ankyra.io.results import (
     write_dock_results,
 )
 from ankyra.logging_setup import get_logger
+from ankyra.manifest import RunStarted
 from ankyra.parallel.gpu import (
     DEFAULT_MAX_BATCH,
     DEFAULT_VRAM_FRACTION,
@@ -111,6 +112,7 @@ def run_dock(
     batch_size: int | None = None,
     max_batch_size: int | None = None,
     vram_fraction: float | None = None,
+    on_start: RunStarted | None = None,
     dry_run: bool = False,
 ) -> CommandResult:
     """ドッキングを1回走らせる。"""
@@ -242,6 +244,8 @@ def run_dock(
                 payload["receptor_check"] = "pending_conversion" if needs_conversion else "verified"
         return CommandResult(payload=payload, exit_code=ExitCode.OK)
 
+    if on_start is not None:
+        on_start(outdir, settings)
     receptor = prepare_receptor(
         pdb,
         fmt=fmt,

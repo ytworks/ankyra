@@ -117,7 +117,7 @@ class CycleResult(ResultModel):
     budget_fired: bool = Field(description="真なら時間上限で打ち切られた可能性がある")
     train: SetStats
     test: SetStats
-    outputs: dict[str, str]
+    outputs: dict[str, str] = Field(description="成果物のパス。model は trained が真のときのみ含む")
 
 
 class AlResult(ResultModel):

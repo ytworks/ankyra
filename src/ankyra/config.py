@@ -54,8 +54,8 @@ class ConfigModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-class CommonOptions(ConfigModel):
-    """すべてのコマンドが受け付ける引数（PLAN.md 6.2）。"""
+class SharedOptions(ConfigModel):
+    """全コマンドで使える設定。コマンド固有の項目は各 *_arguments を参照。"""
 
     json_output: bool = Field(
         default=False,
@@ -74,6 +74,11 @@ class CommonOptions(ConfigModel):
             "能動学習は実モデルを使う場合、これを指定しても全体は再現しない（docs/cli.md 参照）"
         ),
     )
+
+
+class CommonOptions(SharedOptions):
+    """既存の Python API 向けに、共通設定と一部の実行設定をまとめたモデル。"""
+
     dry_run: bool = Field(
         default=False,
         description="実行せず、解決後の設定・実行予定の外部コマンド・対象件数・見積り時間を出す",
@@ -256,7 +261,7 @@ def schema_registry() -> dict[str, type[BaseModel]]:
     from ankyra.schemas import RESULT_MODELS
 
     return {
-        "common": CommonOptions,
+        "common": SharedOptions,
         "box": BoxOptions,
         "doctor": DoctorReport,
         "run_manifest": RunManifest,
@@ -367,6 +372,7 @@ __all__ = [
     "CommonOptions",
     "ConfigModel",
     "EngineName",
+    "SharedOptions",
     "build_settings",
     "dumps_json",
     "get_schema",

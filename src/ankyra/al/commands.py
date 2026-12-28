@@ -52,6 +52,7 @@ from ankyra.io.results import (
     settings_fingerprint,
 )
 from ankyra.logging_setup import configure_logging
+from ankyra.manifest import RunStarted
 from ankyra.prep.commands import CommandResult
 from ankyra.prep.ligand import DropReason, PreparedLigand
 from ankyra.prep.template import REASON_NO_COMMON_CORE, ReferenceMolecule
@@ -370,6 +371,7 @@ def run_al(
     template_sdf: str | None = None,
     log_format: str = "text",
     quiet: bool = False,
+    on_start: RunStarted | None = None,
     dry_run: bool = False,
     resume: bool = False,
     force: bool = False,
@@ -515,6 +517,8 @@ def run_al(
         seed_global(seed)
         state = _initial_state(groups, featurizer)
     del groups
+    if on_start is not None:
+        on_start(outdir, settings)
     engine_settings: dict[str, Any] = {}
     inputs = _CycleInputs()
     dock = build_dock_function(

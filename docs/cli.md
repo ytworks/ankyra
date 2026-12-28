@@ -329,7 +329,7 @@ GPU のメモリ使用量を直接制限する機能はない。`--batch-size` �
 `SIGINT`、`SIGTERM` 時は実行中の子プロセスも停止する。
 
 `--core-atom-mapping` は化合物 ID をキーとする辞書か、`--libpath` の行順に対応する
-一覧で指定する。一覧中の `null` は自動計算を示す。`al` の初期リストにだけある化合物には
+一覧で指定する。一覧中の `null` は自動計算を示す。`al` の初期・再開リストだけにある化合物には
 辞書で指定する。除外やバッチ分割があっても ID ごとの対応は変わらない。
 
 **テンプレートドッキングは、参照化合物を実行前に検証する。** 1分子だけか、
@@ -508,7 +508,7 @@ ankyra al --libpath FILE --pdb FILE
 |---|---|
 | `docked_library_iter_{i}.csv` | 計算済み化合物の一覧（`FP` 列は落とす） |
 | `predicted_list.csv` | 未計算化合物の一覧。毎サイクル上書き |
-| `lgbm_model_{i}.pkl` | 3モデルのリスト |
+| `lgbm_model_{i}.pkl` | 学習に成功したサイクルの3モデルのリスト |
 | `model_result_{i}.txt` | 相関係数・R2・誤差・スコアの最大最小・件数 |
 | `chart_{i}.csv` | サイクルごとの四分位点・相関係数・件数の累積表 |
 | `activelearning.log` | ログ |
@@ -553,7 +553,10 @@ ankyra al --libpath FILE --pdb FILE
 に対して行数が足りない）。**そこで能動学習全体を止めない。**
 3つの fold が揃わなければ「そのサイクルは学習しなかった」として扱い、
 予測値は前のサイクルのまま残す。`--json` の出力の `cycles[].trained` と
-`cycles[].training_failures` に残るので、起きたことは必ず分かる。
+`cycles[].training_failures` に成否と理由を記録する。学習対象が0件のときも同じ。
+3モデルが揃った場合だけ `lgbm_model_{i}.pkl` を保存する。未学習のときは
+`cycles[].outputs.model` を省き、同じサイクル番号の古いモデルがあれば削除する。
+途中まで完了した Optuna の試行を使った再学習は行わない。
 
 一部の fold だけ使わないのは、モデル数が変わると `Confidence`（標準偏差）の
 意味が変わってしまうためである。
@@ -572,7 +575,7 @@ ankyra schema doctor     # 1つだけ
 
 | 名前 | 内容 |
 |---|---|
-| `common` / `box` | 共通の引数、ボックスの指定 |
+| `common` / `box` | 全コマンドに共通の設定（`json_output`、`log_format`、`seed`）、ボックスの指定 |
 | `doctor` / `run_manifest` | 環境検査の出力、実行の記録 |
 | `dock_result` / `al_result` | ドッキングと能動学習の**結果**。正常終了と部分失敗で形は同じ（失敗の有無は `n_failed` と `failed` で見る） |
 | `prep_receptor_result` / `prep_ligands_result` | 前処理の結果 |
@@ -634,8 +637,10 @@ ankyra schema doctor     # 1つだけ
 
 ### 5.4 `run_manifest.json`
 
-実行ごとに出力先へ書く。「この結果はどの入力・どの版・どのシードで出たのか」を
-機械が後から確かめられるようにするためのもの。
+成功または部分失敗で結果を出したときは `run_manifest.json` に実行条件を記録する。
+出力先の確定後、環境不足や変換失敗などの `AnkyraError` で結果を出せず終了したときは、
+既存の結果の記録を保持し、直近の失敗を `run_manifest.failed.json` に別途記録する。
+入力・再開条件の検証失敗（終了コード2）や `--dry-run` ではどちらも書き換えない。
 
 解決後の設定全体、各エンジンの版、入力ファイルの SHA256、乱数シード、ホスト情報、
 実際に使用した GPU の情報、開始時刻、終了時刻、終了コードが入る。GPU を使わない場合の `gpus` は空配列。形は `ankyra schema run_manifest` で取れる。

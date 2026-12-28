@@ -12,8 +12,10 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import IO, Any, Final
 
 from ankyra import PROGRAM_NAME, __version__
@@ -21,7 +23,7 @@ from ankyra.al.arguments import add_al_arguments
 from ankyra.config import DEFAULT_ENGINE, dumps_json, get_schema, load_config_file
 from ankyra.errors import AnkyraError, ErrorCode, ExitCode, UsageError, emit_error
 from ankyra.logging_setup import configure_logging, get_logger
-from ankyra.manifest import utc_now
+from ankyra.manifest import RunStarted, utc_now
 from ankyra.threads import OMP_THREADS_VAR, configure_thread_limits
 
 
@@ -534,6 +536,7 @@ def _handle_al(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
         **_engine_arguments(args),
         log_format=getattr(args, "log_format", None) or "text",
         quiet=bool(getattr(args, "json_output", False)),
+        on_start=_remember_run(args),
         dry_run=bool(args.dry_run),
         resume=bool(args.resume),
     )
@@ -578,6 +581,7 @@ def _handle_dock(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
         max_failure_rate=(args.max_failure_rate if args.max_failure_rate is not None else 1.0),
         failure_rate_min_samples=args.failure_rate_min_samples,
         resume=bool(args.resume),
+        on_start=_remember_run(args),
         dry_run=bool(args.dry_run),
     )
     _write_result(result, args, stdout)
@@ -603,6 +607,7 @@ def _handle_prep_receptor(args: argparse.Namespace, stdout: IO[str]) -> ExitCode
         cache_dir=args.cache_dir,
         force=bool(args.force),
         timeout_s=args.timeout_s if args.timeout_s is not None else DEFAULT_TIMEOUT_S,
+        on_start=_remember_run(args),
         dry_run=bool(args.dry_run),
     )
     _write_result(result, args, stdout)
@@ -620,10 +625,21 @@ def _handle_prep_ligands(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
         seed=args.seed,
         max_failure_rate=(args.max_failure_rate if args.max_failure_rate is not None else 1.0),
         failure_rate_min_samples=args.failure_rate_min_samples,
+        on_start=_remember_run(args),
         dry_run=bool(args.dry_run),
     )
     _write_result(result, args, stdout)
     return result.exit_code
+
+
+def _remember_run(args: argparse.Namespace) -> RunStarted:
+    """処理中に例外が起きた場合にも、実際に選ばれた出力先と設定を使う。"""
+
+    def remember(directory: Path, settings: dict[str, Any]) -> None:
+        args.resolved_output_dir = str(directory)
+        args.resolved_settings = settings
+
+    return remember
 
 
 def _write_result(result: Any, args: argparse.Namespace, stdout: IO[str]) -> None:
@@ -634,7 +650,9 @@ def _write_result(result: Any, args: argparse.Namespace, stdout: IO[str]) -> Non
     （引数の値を見ると、既定値を使った場合に違う場所へ書いてしまう）。
     """
     args.resolved_output_dir = getattr(result, "output_dir", None)
-    args.resolved_settings = getattr(result, "resolved_settings", None) or {}
+    args.resolved_settings = getattr(result, "resolved_settings", None) or getattr(
+        args, "resolved_settings", {}
+    )
     engine_settings = result.payload.get("engine_settings") or {}
     args.used_gpu_ids = engine_settings.get("gpus", [])
     if getattr(args, "json_output", False):
@@ -830,7 +848,7 @@ def _coerce(value: Any, action: argparse.Action, key: str, path: str) -> Any:
     return converted
 
 
-def apply_config_file(args: argparse.Namespace, *, argv: Sequence[str] | None = None) -> None:
+def apply_config_file(args: argparse.Namespace, *, argv: Sequence[str] | None = None) -> list[str]:
     """``--config`` の内容を引数に合成する（docs/cli.md §2）。
 
     優先順位は **既定値 → ファイル → コマンドラインで明示した値**。
@@ -843,7 +861,7 @@ def apply_config_file(args: argparse.Namespace, *, argv: Sequence[str] | None = 
     """
     path = getattr(args, "config", None)
     if not path:
-        return
+        return []
     file_values = load_config_file(path)
     allowed = configurable_keys(args)
     unknown = sorted(set(file_values) - allowed)
@@ -867,13 +885,7 @@ def apply_config_file(args: argparse.Namespace, *, argv: Sequence[str] | None = 
         action = actions.get(key)
         setattr(args, key, _coerce(value, action, key, str(path)) if action else value)
         applied.append(key)
-    if applied:
-        get_logger().debug(
-            "設定ファイルから %d 項目を使った: %s",
-            len(applied),
-            ", ".join(sorted(applied)),
-            extra={"config": str(path), "applied": sorted(applied)},
-        )
+    return sorted(applied)
 
 
 def require_values(args: argparse.Namespace) -> None:
@@ -913,6 +925,7 @@ def write_run_manifest(
     started_at: str,
     exit_code: int,
     argv: Sequence[str] | None,
+    failed: bool = False,
 ) -> None:
     """``run_manifest.json`` を出力先に書く（docs/cli.md §5.4 の約束）。
 
@@ -960,7 +973,7 @@ def write_run_manifest(
     )
     manifest = manifest.model_copy(update={"finished_at": utc_now(), "exit_code": int(exit_code)})
     try:
-        path = write_manifest(directory, manifest)
+        path = write_manifest(directory, manifest, failed=failed)
     except OSError as error:
         get_logger().warning(
             "実行の記録を書けなかった: %s（%s）",
@@ -1001,24 +1014,10 @@ def main(argv: Sequence[str] | None = None, *, stdout: IO[str] | None = None) ->
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    # ログを先に立てる。進捗・警告は標準エラー出力へ、--json のときは警告以上に絞る。
-    # 共通引数はサブコマンド側に付けているので、サブコマンド無しで呼ばれると
-    # これらの属性は存在しない。getattr で受ける。
-    configure_logging(
-        log_format=getattr(args, "log_format", None) or "text",
-        quiet=bool(getattr(args, "json_output", False)),
-    )
     # LightGBM が OpenMP の既定（全コア）で桁違いに遅くなるのを避ける。
     # モデルのパラメータは触らない（ankyra.threads の docstring に実測値がある）。
     # LightGBM を import する前に設定する必要があるので、ここで行う。
     configured_threads = configure_thread_limits()
-    if configured_threads is not None:
-        get_logger().debug(
-            "%s を %d に設定した",
-            OMP_THREADS_VAR,
-            configured_threads,
-            extra={"omp_num_threads": configured_threads},
-        )
 
     handler: Callable[[argparse.Namespace, IO[str]], ExitCode] | None = getattr(
         args, "handler", None
@@ -1031,11 +1030,26 @@ def main(argv: Sequence[str] | None = None, *, stdout: IO[str] | None = None) ->
     try:
         # 設定ファイルを**入力の検証より前に**合成する（docs/cli.md §2）。
         # 既定値 → ファイル → 明示したコマンドライン引数、の順。
-        apply_config_file(args, argv=argv)
+        applied = apply_config_file(args, argv=argv)
         configure_logging(
             log_format=getattr(args, "log_format", None) or "text",
+            level=logging.DEBUG if getattr(args, "debug", False) else logging.INFO,
             quiet=bool(getattr(args, "json_output", False)),
         )
+        if applied:
+            get_logger().debug(
+                "設定ファイルから %d 項目を使った: %s",
+                len(applied),
+                ", ".join(applied),
+                extra={"config": str(args.config), "applied": applied},
+            )
+        if configured_threads is not None:
+            get_logger().debug(
+                "%s を %d に設定した",
+                OMP_THREADS_VAR,
+                configured_threads,
+                extra={"omp_num_threads": configured_threads},
+            )
         require_values(args)
         from ankyra.config import validate_seed
 
@@ -1051,14 +1065,16 @@ def main(argv: Sequence[str] | None = None, *, stdout: IO[str] | None = None) ->
         return code
     except AnkyraError as error:
         emit_error(error)
-        # 失敗した実行も記録する。出力先が決まる前に落ちた場合は書けない
-        write_run_manifest(
-            args,
-            directory=getattr(args, "resolved_output_dir", None),
-            started_at=started_at,
-            exit_code=int(error.exit_code),
-            argv=argv,
-        )
+        # 再開の照合失敗や不正な入力では既存の出力先に触れない。
+        if error.exit_code != ExitCode.USAGE:
+            write_run_manifest(
+                args,
+                directory=getattr(args, "resolved_output_dir", None),
+                started_at=started_at,
+                exit_code=int(error.exit_code),
+                argv=argv,
+                failed=True,
+            )
         return int(error.exit_code)
     except KeyboardInterrupt:
         emit_error(

@@ -252,7 +252,7 @@ The full reference, including every `al` option, is in [docs/cli.md](docs/cli.md
 |---|---|
 | `docked_library_iter_{i}.csv` | Compounds docked so far |
 | `predicted_list.csv` | Compounds not docked yet, with their predictions. Overwritten every cycle |
-| `lgbm_model_{i}.pkl` | A list of the three models of cycle *i* |
+| `lgbm_model_{i}.pkl` | The three models for cycle *i*, only when training succeeds |
 | `model_result_{i}.txt` | Correlation, R², error, score range and counts |
 | `chart_{i}.csv` | Cumulative table with quartiles, correlation and counts per cycle |
 | `activelearning.log` | Log |
@@ -296,7 +296,12 @@ and a `detail`.
 `common`, `box`, `doctor`, `run_manifest`, `dock_result`, `al_result`, `prep_receptor_result`,
 `prep_ligands_result`, `dry_run_result`, and `<command>_arguments` for each command. The argument
 schemas are generated from the actual parser, and a test checks that they match. Result schemas allow
-extra keys, so new output fields do not break callers.
+extra keys, so new output fields do not break callers. The `common` schema lists only
+`json_output`, `log_format` and `seed`. Check each command's argument schema for other options.
+
+After the output directory is resolved, an execution error such as a failed conversion is
+recorded in `run_manifest.failed.json`. This preserves the previous `run_manifest.json`.
+Input validation errors and dry runs leave both files untouched.
 
 **What actually ran.** `engine_settings` in the result holds the resolved engine settings: the
 number of Vina workers really started, the GPU numbers really used, the batch sizes, and whether
@@ -351,6 +356,8 @@ A few behaviours worth knowing:
 
 - If a cycle has too few docked compounds for LightGBM, the loop does not stop. That cycle is
   marked `"trained": false` in `cycles[]` and the previous predictions are kept.
+  The cycle reports a reason in `training_failures`, omits `outputs.model` and leaves no model
+  file for that cycle.
 - `--resume` requires `al_state.json`, saved before the first selection and after each completed
   cycle. You can increase `--max-iter`. Missing state or incompatible settings cause exit code 2.
   To resume an older file format, use the previous version or start a fresh run in a new directory.

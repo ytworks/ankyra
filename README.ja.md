@@ -245,7 +245,7 @@ JSON の `failure_rate_exceeded` と `n_unprocessed` で超過の有無と未処
 |---|---|
 | `docked_library_iter_{i}.csv` | それまでにドッキングした化合物 |
 | `predicted_list.csv` | まだドッキングしていない化合物と予測値。毎サイクル上書きする |
-| `lgbm_model_{i}.pkl` | サイクル *i* の3モデルのリスト |
+| `lgbm_model_{i}.pkl` | 学習に成功したサイクル *i* の3モデルのリスト |
 | `model_result_{i}.txt` | 相関係数、R²、誤差、スコアの範囲、件数 |
 | `chart_{i}.csv` | サイクルごとの四分位点・相関係数・件数の累積表 |
 | `activelearning.log` | ログ |
@@ -287,7 +287,11 @@ ankyra は、呼び出す側のプログラムに対して次のことを約束�
 `doctor`、`run_manifest`、`dock_result`、`al_result`、`prep_receptor_result`、`prep_ligands_result`、
 `dry_run_result` と、各コマンドの `<コマンド>_arguments` である。引数のスキーマは実際の引数定義から
 生成しており、一致することをテストで検査している。結果のスキーマは知らないキーを許すので、
-出力に項目が増えても呼び出し側は壊れない。
+出力に項目が増えても呼び出し側は壊れない。`common` は共通の `json_output`、`log_format`、
+`seed` だけを含む。その他の項目は各コマンドの引数スキーマで確認する。
+
+出力先の確定後に変換失敗などで実行が終了した場合は、前回の `run_manifest.json` を保持し、
+`run_manifest.failed.json` に記録する。入力の検証失敗や `--dry-run` ではどちらも変更しない。
 
 **実際に何が走ったか。** 結果の `engine_settings` に解決後のエンジン設定が入る。実際に立てた Vina の
 プロセス数、実際に使った GPU の番号、投入件数、Vina が自動シードを使ったか（`seed_is_auto`）などである。
@@ -337,6 +341,7 @@ ankyra は、呼び出す側のプログラムに対して次のことを約束�
 
 - ドッキング済みの化合物が少なすぎて LightGBM が学習できないサイクルでも、ループは止まらない。
   そのサイクルは `cycles[]` で `"trained": false` になり、予測値は前のサイクルのまま残る。
+  `training_failures` に理由を残し、`outputs.model` を省く。そのサイクルのモデルファイルは残さない。
 - `--resume` には、最初の選択前と各サイクル終了時に保存した `al_state.json` が必要。
   `--max-iter` は増やせる。状態がない場合や設定の不一致は終了コード2になる。
   旧形式の結果を引き継ぐには以前の版を使う。新規実行には別の出力先を指定する。

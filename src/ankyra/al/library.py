@@ -271,11 +271,16 @@ class LibraryGroups:
     n_targets: int
 
     def mapping_ids(self, *, by_id: bool) -> list[str]:
-        """一覧は主 CSV の行順。ID 辞書では初期リストだけにある ID も指定できる。"""
-        ids = self.main.ids
-        if by_id and self.initial is not None:
-            ids.extend(self.initial.ids)
-        return ids
+        """一覧は主 CSV の行順。ID 辞書では3リストすべての ID を初出順に扱う。"""
+        if not by_id or (self.initial is None and self.restart is None):
+            return self.main.ids
+        ids = (
+            cid
+            for library in (self.main, self.initial, self.restart)
+            if library is not None
+            for cid in library.ids
+        )
+        return list(dict.fromkeys(ids))
 
 
 def _count_unique_ids(rows: Iterable[tuple[str, str]]) -> int:

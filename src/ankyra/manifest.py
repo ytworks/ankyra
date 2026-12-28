@@ -13,6 +13,7 @@ import os
 import platform
 import socket
 import sys
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final
@@ -25,6 +26,10 @@ from ankyra.io.atomic import atomic_write
 
 #: マニフェストのファイル名。
 MANIFEST_FILENAME: Final[str] = "run_manifest.json"
+FAILED_MANIFEST_FILENAME: Final[str] = "run_manifest.failed.json"
+
+# 出力先が確定した実行だけを CLI が記録できるようにする。引数検証や dry-run は対象外。
+RunStarted = Callable[[Path, dict[str, Any]], None]
 
 #: ハッシュを取るときの読み込み単位。巨大な化合物リストでもメモリを食わない。
 _CHUNK_BYTES: Final[int] = 1024 * 1024
@@ -126,18 +131,20 @@ def start_manifest(
     )
 
 
-def write_manifest(directory: str | Path, manifest: RunManifest) -> Path:
+def write_manifest(directory: str | Path, manifest: RunManifest, *, failed: bool = False) -> Path:
     """マニフェストを出力先に書く。原子的に書くので途中で落ちても壊れない。"""
-    path = Path(directory) / MANIFEST_FILENAME
+    path = Path(directory) / (FAILED_MANIFEST_FILENAME if failed else MANIFEST_FILENAME)
     with atomic_write(path) as handle:
         handle.write(manifest.to_json() + "\n")
     return path
 
 
 __all__ = [
+    "FAILED_MANIFEST_FILENAME",
     "MANIFEST_FILENAME",
     "InputFile",
     "RunManifest",
+    "RunStarted",
     "file_digest",
     "host_info",
     "start_manifest",
