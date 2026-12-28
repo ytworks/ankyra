@@ -95,13 +95,18 @@ def test_oom_reduction_takes_priority_over_transient_limit_for_same_key(
     assert tuner(learned).suggest() == 32
 
 
-def test_stale_growth_does_not_undo_another_writers_oom(learned: Path) -> None:
+@pytest.mark.parametrize("after_growth", [False, True])
+def test_stale_growth_does_not_undo_another_writers_oom(learned: Path, after_growth: bool) -> None:
     first, second = tuner(learned), tuner(learned)
     assert first.grow() == 96
-    assert second.shrink() == 32
+    if after_growth:
+        assert second.grow() == 96
+        assert second.grow() == 144
+    expected = 72 if after_growth else 32
+    assert second.shrink() == expected
     second.save()
     first.save()
-    assert tuner(learned).suggest() == 32
+    assert tuner(learned).suggest() == expected
 
 
 @pytest.mark.parametrize("use_cache", [True, False])

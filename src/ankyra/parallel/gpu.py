@@ -350,7 +350,7 @@ class BatchTuner:
     use_cache: bool = True
     current: int = field(init=False)
     limit: int = field(init=False)
-    _baseline: int = field(init=False)
+    _baseline: int | None = field(init=False)
     _grew: bool = field(default=False, init=False)
     _oom_size: int | None = field(default=None, init=False)
 
@@ -379,7 +379,7 @@ class BatchTuner:
         learned = self._cached_size(self._load())
         self.current = max(1, min(learned or start, self.limit))
         # 実行時の上限を適用する前の履歴を保存時の比較に使う。
-        self._baseline = learned or self.current
+        self._baseline = learned
 
     def _cached_size(self, records: Mapping[str, Any]) -> int | None:
         value = records.get(self.key)
@@ -449,7 +449,7 @@ class BatchTuner:
             return None
         if self._oom_size is not None:
             return self._oom_size
-        if self._grew and self.current > self._baseline:
+        if self._grew and self.current > (self._baseline or 0):
             return self.current
         return None
 
@@ -475,11 +475,11 @@ class BatchTuner:
                 records = self._load()
                 latest = self._cached_size(records)
                 if latest is not None:
-                    # 読込後に別プロセスが縮小した値を、古い成功記録で戻さない。
-                    if self._oom_size is None:
-                        if latest < self._baseline or latest >= update:
+                    # 別プロセスが拡大後に OOM で縮小した値は、元の値より大きい場合もある。
+                    # 記録が変わっていたら古い成功記録は捨て、OOM 同士は小さい方を残す。
+                    if latest != self._baseline:
+                        if self._oom_size is None:
                             return
-                    elif latest != self._baseline:
                         update = min(update, latest)
                     if latest == update:
                         return
@@ -488,6 +488,7 @@ class BatchTuner:
                     output.write(
                         json.dumps(records, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
                     )
+                self._baseline = update
         except OSError as error:
             log.warning(
                 "投入件数のキャッシュを書けないので記録しない: %s（%s）",

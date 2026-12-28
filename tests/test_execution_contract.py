@@ -450,3 +450,55 @@ def test_dock_limit_does_not_restart_auto_tuning(
     monkeypatch.setattr(unidock2, "dock_batch", dock)
     code, data = run(*args, "--engine", "unidock2", "--max-failure-rate", "0.1", "--no-cache")
     assert code == 0 and data["n_docked"] == 40 and batches == [16, 24]
+
+
+@pytest.mark.parametrize("batch_size", [2, 3])
+def test_dock_records_gpu_submission_even_when_stopped_before_oom_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch_size: int
+) -> None:
+    """3件目の前処理で停止する。2件ずつなら GPU 0 に投入済み、3件なら未投入。"""
+    from ankyra.engines import unidock2
+    from ankyra.parallel import gpu
+
+    args = dock_args(tmp_path, "A,CCO\nB,CCC\nC,invalid!\n")
+    receptor = tmp_path / "test.dms"
+    receptor.write_bytes(b"dms")
+    args[args.index("--pdb") + 1] = str(receptor)
+    devices = [gpu.GpuInfo(i, "Test", 96 * 1024) for i in range(2)]
+    monkeypatch.setattr(gpu, "discover_gpus", lambda: devices)
+    monkeypatch.setattr(unidock2, "unidock2_binary", lambda: "fake")
+    monkeypatch.setattr(unidock2, "_engine_version", lambda _: "test")
+    monkeypatch.setattr(cli, "_engine_versions", lambda _: {})
+    monkeypatch.setattr(doctor, "collect_gpus", lambda: ([], None, None, None))
+    calls: list[tuple[int, list[str]]] = []
+
+    def oom(
+        batch: list[tuple[str, Path]], *, gpu_device_id: int, **kwargs: Any
+    ) -> list[DockOutcome]:
+        calls.append((gpu_device_id, [cid for cid, _ in batch]))
+        return [DockOutcome(cid, error="CUDA out of memory") for cid, _ in batch]
+
+    monkeypatch.setattr(unidock2, "dock_batch", oom)
+    code, data = run(
+        *args,
+        "--engine",
+        "unidock2",
+        "--batch-size",
+        str(batch_size),
+        "--max-failure-rate",
+        "0",
+        "--no-cache",
+    )
+    assert code == 3 and data["failure_rate_exceeded"]
+    assert data["n_unprocessed"] == 2 and data["n_failed"] == 1
+    assert list(load_progress(data["output"]["progress"])) == ["C"]
+    settings = data["engine_settings"]
+    if batch_size == 2:
+        assert calls == [(0, ["A", "B"])]
+        assert settings is not None
+        assert settings["gpus"] == [0]
+        assert settings["initial_batch_size"] == 2
+        assert settings["initial_batch_sizes"] == {"0": 2}
+    else:
+        assert calls == []
+        assert settings is None
