@@ -254,7 +254,7 @@ def run_dock(
     )
     stamp = make_stamp(receptor.path)
     if not resume:
-        reset_progress(progress_path)
+        reset_progress(progress_path, force=force)
     results = load_progress(progress_path, stamp=stamp) if resume else {}
     n_resumed = len(results)
     store = PoseStore(outdir / "poses")

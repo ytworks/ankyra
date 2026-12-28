@@ -502,3 +502,31 @@ def test_dock_records_gpu_submission_even_when_stopped_before_oom_retry(
     else:
         assert calls == []
         assert settings is None
+
+
+@pytest.mark.parametrize(
+    ("command", "filename"),
+    [("dock", "progress.jsonl"), ("al", "docking_progress.jsonl"), ("al", "al_state.json")],
+)
+def test_progress_created_during_preparation_is_preserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, filename: str
+) -> None:
+    from ankyra.engines import commands
+    from ankyra.prep import receptor
+
+    args = dock_args(tmp_path)
+    args[0] = command
+    out = tmp_path / "out"
+    history = out / filename
+    original = receptor.prepare_receptor
+
+    def prepare(*a: Any, **kw: Any) -> receptor.PreparedReceptor:
+        prepared = original(*a, **kw)
+        out.mkdir(exist_ok=True)
+        history.write_bytes(b"concurrent job")
+        return prepared
+
+    monkeypatch.setattr(commands if command == "dock" else receptor, "prepare_receptor", prepare)
+    assert run(*args)[0] == 2
+    assert history.read_bytes() == b"concurrent job"
+    assert list(out.iterdir()) == [history]

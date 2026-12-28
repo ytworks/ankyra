@@ -540,6 +540,9 @@ def run_al(
         resume=resume,
     )
 
+    if not resume:
+        check_progress_paths(state_path(outdir), resume=False, force=force)
+        reset_progress(outdir / AL_DOCKING_PROGRESS, force=force)
     outdir.mkdir(parents=True, exist_ok=True)
     configure_logging(
         log_format="json" if log_format == "json" else "text",
@@ -549,7 +552,6 @@ def run_al(
     )
     if not resume:
         # 最初の選択に使う乱数状態も保存する。1サイクル目の中断も通常の再開と同じ。
-        reset_progress(outdir / AL_DOCKING_PROGRESS)
         save_state(resultpath, state, settings=resume_values)
 
     def surrogate_factory() -> EnsembleSurrogate:
