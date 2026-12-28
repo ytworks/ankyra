@@ -512,6 +512,26 @@ def collect_gpus() -> tuple[list[GpuInfo], str | None, str | None, Check]:
         gpus, driver, cuda = _collect_gpus_via_smi()
         source = "nvidia-smi"
 
+    from ankyra.errors import EnvironmentNotReady
+    from ankyra.parallel.gpu import visible_device_mask
+
+    try:
+        allowed = visible_device_mask()
+    except EnvironmentNotReady as exc:
+        return (
+            [],
+            driver,
+            cuda,
+            Check(
+                name="gpu",
+                status="error",
+                requirement="unidock2",
+                detail=exc.message,
+                hint=exc.hint,
+            ),
+        )
+    if allowed is not None:
+        gpus = [gpu for gpu in gpus if gpu.index in allowed]
     if gpus:
         check = Check(
             name="gpu",
