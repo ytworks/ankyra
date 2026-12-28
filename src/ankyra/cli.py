@@ -83,6 +83,12 @@ def _common_options() -> _Parser:
 def _add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     """dock と al で同じオプションを登録する。"""
     parser.add_argument(
+        "--force",
+        action="store_true",
+        default=None,
+        help="出力先のこのコマンドの進捗を初期化して新規実行する（--resume と併用不可）",
+    )
+    parser.add_argument(
         "--num-modes",
         "--num_modes",
         dest="num_modes",
@@ -532,6 +538,7 @@ def _handle_al(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
 
 def _engine_arguments(args: argparse.Namespace) -> dict[str, Any]:
     return dict(
+        force=bool(args.force),
         num_modes=args.num_modes,
         workers=args.workers,
         cpu_per_worker=args.cpu_per_worker,
@@ -628,6 +635,10 @@ def _write_result(result: Any, args: argparse.Namespace, stdout: IO[str]) -> Non
         return
     payload = result.payload
     if payload.get("dry_run"):
+        if payload.get("receptor_check") == "pending_conversion":
+            stdout.write("暫定値（受容体の変換結果は本実行で再照合）\n")
+        if "n_resumed" in payload:
+            stdout.write(f"再開済み {payload['n_resumed']} 件\n")
         stdout.write(f"対象 {payload['n_targets']} 件\n")
         seconds = payload["estimated_seconds"]
         stdout.write(f"見積り {seconds} 秒\n" if seconds is not None else "見積り 不明\n")

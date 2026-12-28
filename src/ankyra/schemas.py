@@ -177,6 +177,10 @@ class DryRunResult(ResultModel):
     dry_run: bool = Field(description="常に真")
     settings: dict[str, Any] = Field(description="解決後の設定")
     n_targets: int = Field(description="計算対象の件数")
+    n_resumed: int | None = Field(default=None, description="dock の再開時に再計算しない件数")
+    receptor_check: str | None = Field(
+        default=None, description="pending_conversion の場合は受容体の変換結果を本実行で再照合する"
+    )
     planned_commands: list[list[str]] = Field(description="実行予定の外部コマンド")
     estimated_seconds: float | None = Field(description="所要時間の見積り。分からなければ null")
     estimate_reason: str | None = Field(

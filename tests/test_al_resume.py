@@ -26,11 +26,12 @@ from ankyra.al.checkpoint import (
     RESUME_CRITICAL_KEYS,
     STATE_FILENAME,
     load_state,
+    read_checkpoint,
     save_state,
     state_path,
 )
 from ankyra.al.loop import ALState, CycleReport, Deps, run_active_learning
-from ankyra.errors import ExitCode, UsageError
+from ankyra.errors import ErrorCode, ExitCode, UsageError
 from fakes import allow_all, fake_dock, fake_surrogate_factory
 from test_golden import MAX_CUTOFF, MIN_CUTOFF, SAMPLE_NUM, SEED, build_library
 
@@ -290,6 +291,54 @@ def test_unknown_format_version_is_refused(tmp_path: Path) -> None:
     assert "999" in caught.value.message
 
 
+@pytest.mark.parametrize(
+    "field",
+    [
+        ("cycle",),
+        ("n_restart",),
+        ("n_initial_library",),
+        ("docked", 0, "Docking"),
+        ("undocked", 0, "Predict"),
+        ("undocked", 0, "Confidence"),
+        ("chart_rows", 0, "q50"),
+        ("chart_rows", 0, "n_eval"),
+        ("chart_rows", 0, "n_remain"),
+        ("chart_rows", 0, "n_lib_total"),
+        ("rng", "position"),
+        ("rng", "has_gauss"),
+        ("rng", "cached_gaussian"),
+        ("rng", "key", 12),
+        ("settings", "seed"),
+        ("settings", "center", 1),
+    ],
+)
+def test_checkpoint_rejects_boolean_numbers_before_restoring_rng(
+    tmp_path: Path, field: tuple[str | int, ...]
+) -> None:
+    """true が 1 に等しい項目でも、状態の読み込み時点で拒否する。"""
+    from ankyra.report import make_chart_row
+
+    compounds, _ = build_library()
+    state = ALState(docked=compounds[:1], undocked=compounds[1:2], cycle=1)
+    state.chart_rows.append(make_chart_row(state.docked, state.undocked))
+    settings = {**SETTINGS, "seed": 1, "center": [0.0, 1.0, 2.0], "is_dump": True}
+    path = save_state(tmp_path, state, settings=settings)
+    stored = read_checkpoint(tmp_path, settings=settings)
+    assert stored["format"] == 2
+    item: Any = stored
+    for key in field[:-1]:
+        item = item[key]
+    item[field[-1]] = True
+    path.write_text(json.dumps(stored), encoding="utf-8")
+
+    before = rng.state_fingerprint()
+    with pytest.raises(UsageError) as caught:
+        read_checkpoint(tmp_path, settings=settings)
+    assert caught.value.code == ErrorCode.RESUME_CONFIG_MISMATCH
+    assert caught.value.exit_code == ExitCode.USAGE
+    assert rng.state_fingerprint() == before
+
+
 # --------------------------------------------------------------------------
 # 乱数状態
 # --------------------------------------------------------------------------
@@ -361,7 +410,6 @@ def test_statistics_require_finite_pairs() -> None:
 
 @pytest.mark.parametrize("line", ['{"id":"A","score":null,"poses":[{"bad":1}]}', "{", "null"])
 def test_progress_rejects_invalid_records(tmp_path: Path, line: str) -> None:
-    from ankyra.errors import ErrorCode
     from ankyra.io.results import load_progress
 
     path = tmp_path / "progress.jsonl"
