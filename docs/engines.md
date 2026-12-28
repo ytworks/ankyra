@@ -648,6 +648,8 @@ n_docked=3/6  骨格で除去=3  最良=-7.763
 
 受容体の PDBQT 化には Meeko の `mk_prepare_receptor.py` または `mk_prepare_receptor` を使う。
 どちらも見つからなければ Open Babel の `obabel` を使う。
+配位子の変換には常に Meeko を使う。受容体変換コマンドが残っていて Meeko を import できない場合、
+`doctor` は受容体の変換もエラーと判定する。
 ADFRsuite の `prepare_receptor` と pdbfixer による前処理は対象外。
 Uni-Dock2 専用環境の pdbfixer は Uni-Dock2 自身の依存である。
 

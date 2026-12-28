@@ -31,7 +31,7 @@ from typing import Any, Final
 import yaml
 
 from ankyra.engines.base import DockOutcome, DockRequest, PoseScore, order_by_input
-from ankyra.errors import AnkyraError, EnvironmentNotReady, ErrorCode
+from ankyra.errors import UNIDOCK2_INSTALL_HINT, AnkyraError, EnvironmentNotReady, ErrorCode
 from ankyra.io.atomic import atomic_write
 from ankyra.logging_setup import get_logger
 from ankyra.parallel.gpu import BATCH_TUNING_FILENAME, DEFAULT_MAX_BATCH, DEFAULT_VRAM_FRACTION
@@ -126,8 +126,7 @@ def unidock2_binary() -> str:
         raise EnvironmentNotReady(
             ErrorCode.ENGINE_NOT_FOUND,
             "unidock2 が PATH に無い",
-            "micromamba create -n ud2 -c http://quetz.dp.tech:8088/get/baymax "
-            "-c conda-forge 'unidock2=0.6.3=cuda13_py310_2' python=3.10 で導入すること",
+            UNIDOCK2_INSTALL_HINT,
         )
     return found
 

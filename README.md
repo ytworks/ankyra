@@ -171,6 +171,9 @@ uv run ankyra doctor --json
 ```
 
 Meeko, which turns molecules into PDBQT files for Vina, is installed as a Python dependency.
+For raw receptor PDBs, check for missing atoms and nonstandard residues. Meeko can add
+some missing hydrogens. If conversion fails, clean the structure, add hydrogens as needed,
+or supply a prepared PDBQT file. Ankyra does not run PDBFixer.
 
 Uni-Dock2 runs as an external command in its own Python 3.10 environment. If you already have
 a verified installation, append its `bin` directory to `PATH` and check `unidock2 --version`.

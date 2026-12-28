@@ -223,6 +223,9 @@ ankyra doctor [--json] [--workdir DIR] [--config FILE] [--log-format {text,json}
 ### 4.2 `ankyra prep receptor`
 
 受容体をエンジンが受け取る形式にして、結果をキャッシュする。
+Vina 用に生 PDB を変換する際は欠損原子や非標準残基を確認する。Meeko が水素を補える場合もあり、
+入力に水素が無くても変換できる。PDBFixer による自動修復は行わない。
+変換失敗時は構造を修正し、必要に応じて水素を加えるか、準備済みの PDBQT を指定する。
 
 ```
 ankyra prep receptor --pdb FILE [--format {pdbqt,dms}] [--cache-dir DIR]
