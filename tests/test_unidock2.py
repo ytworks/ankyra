@@ -668,6 +668,7 @@ def test_tuners_merge_concurrent_saves(tmp_path: Path) -> None:
     ready = threading.Barrier(len(tuners), timeout=5)
 
     def save(tuner: BatchTuner) -> None:
+        tuner.grow()
         ready.wait()
         tuner.save()
 
@@ -959,8 +960,8 @@ def test_gpu_cli_to_yaml_and_progress(
     assert len(rows) == data["n_docked"] == 2
     assert len(files) == 1 and files[0].exists()
     assert all(str(files[0]) in row for row in rows)
-    keys = json.loads((tmp_path / "cache" / "batch_tuning.json").read_text())
-    assert list(keys) == ["B|49152|balance|small|0.6.3"]
+    # 一時的な --max-batch-size 2 の値は学習結果として保存しない。
+    assert not (tmp_path / "cache" / "batch_tuning.json").exists()
 
 
 def test_python_api_cannot_override_parent_device_mask(

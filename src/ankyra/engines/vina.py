@@ -351,7 +351,7 @@ class VinaEngine:
         if request.seed is None or request.seed == 0:
             log.warning(
                 "この実行の Vina は自動シードを使うので再現しない（%s）。"
-                "再現させたいなら 0 以外の整数を --seed に指定すること",
+                "再現させたいなら 正の整数を --seed に指定すること",
                 "--seed を指定していない" if request.seed is None else "--seed 0 を指定した",
             )
         requested = self.workers if self.workers is not None else default_workers()
