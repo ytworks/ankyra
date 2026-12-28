@@ -29,6 +29,7 @@ import contextlib
 import pickle
 import sys
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import Any, Final, Protocol, runtime_checkable
 
 import numpy as np
@@ -76,7 +77,7 @@ MODEL_NEUTRAL_KNOBS: Final[dict[str, Any]] = {
 #: 探索の上限（判断14）。発火しない安全網として置く。
 DEFAULT_TIME_BUDGET_S: Final[int] = 21600
 
-#: Tuner が1 fold で回す試行回数の実測値。上限の発火を検出するのに使う。
+#: Tuner が1 fold で回す試行回数の実測値。上限到達の判定には使わない。
 MEASURED_TRIALS_PER_FOLD: Final[int] = 65
 
 
@@ -112,7 +113,7 @@ class OptunaLGBMFoldTrainer:
     seed: int | None = None
     time_budget_s: int | None = DEFAULT_TIME_BUDGET_S
     name: str = "optuna-lgbm"
-    #: fold ごとの試行回数。上限の発火を検出するために記録する。
+    #: fold ごとの完了試行回数。
     trials_per_fold: list[int] = field(default_factory=list)
     #: 上限が発火したとみられる fold があったか。
     budget_fired: bool = False
@@ -128,7 +129,7 @@ class OptunaLGBMFoldTrainer:
         optuna.logging.set_verbosity(optuna.logging.WARNING)
 
         # 試行回数を数えるために study を自分で作る。
-        # direction と sampler を揃えれば結果はビット単位で同じ（docs/model.md §3.7）。
+        # この指定だけでは探索の決定性を保証しない（docs/model.md §3.7）。
         study = optuna.create_study(
             direction="minimize",  # metric は rmse なので小さいほど良い
             sampler=optuna.samplers.TPESampler(seed=self.seed),
@@ -140,6 +141,7 @@ class OptunaLGBMFoldTrainer:
         # だけでなければならない（PLAN.md 6.2）ので、そのままでは出力が壊れる。
         # callbacks の指定は変えず、出力先だけを移す（数値は変わらない）。
         with contextlib.redirect_stdout(sys.stderr):
+            started = monotonic()
             booster = tuner_lgb.train(
                 build_params(self.seed),
                 lgb.Dataset(x_fit, label=y_fit),
@@ -154,20 +156,23 @@ class OptunaLGBMFoldTrainer:
                 show_progress_bar=False,
             )
 
+        elapsed = monotonic() - started
         # Tuner の戻り値は型情報を持たないので、ここで protocol に合わせて受け直す
         model: FoldModel = booster
         completed = len([t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE])
         self.trials_per_fold.append(completed)
-        if completed < MEASURED_TRIALS_PER_FOLD:
-            # 上限が発火すると打ち切り位置が機械の速さに依存するので、
-            # その実行について再現性を主張してはいけない（docs/model.md §3.7）。
+        if self.time_budget_s is not None and elapsed >= self.time_budget_s:
             self.budget_fired = True
             log.warning(
-                "探索が %d 試行で終わった（通常は %d 前後）。time_budget が発火した可能性がある。"
-                "この実行の数値は機械の速さに依存する",
+                "探索が時間上限に達した（%.2f 秒、上限 %d 秒、%d 試行）。打ち切られた可能性がある",
+                elapsed,
+                self.time_budget_s,
                 completed,
-                MEASURED_TRIALS_PER_FOLD,
-                extra={"n_trials": completed, "expected": MEASURED_TRIALS_PER_FOLD},
+                extra={
+                    "n_trials": completed,
+                    "elapsed_s": elapsed,
+                    "time_budget_s": self.time_budget_s,
+                },
             )
         return model
 
