@@ -81,6 +81,8 @@ This takes about 30 seconds. The JSON on stdout looks like this (shortened):
   "engine_settings": {"cpu_per_worker": 1, "engine": "vina", "exhaustiveness": 8,
                       "num_modes": 9, "seed": 42, "seed_is_auto": false, "workers": 5},
   "failed": [],
+  "failure_rate_exceeded": false,
+  "n_unprocessed": 0,
   "n_docked": 5,
   "n_failed": 0,
   "output": {"progress": "out/progress.jsonl", "results_csv": "out/docking_results.csv"},
@@ -112,19 +114,22 @@ docker run --rm --gpus all --user "$(id -u):$(id -g)" -e ANKYRA_CACHE_DIR=/work/
 docker run --rm --gpus all --user "$(id -u):$(id -g)" -e ANKYRA_CACHE_DIR=/work/.ankyra-cache \
   -v "$PWD:/work" ghcr.io/ytworks/ankyra:gpu \
   al --libpath library.csv --pdb receptor.pdb --boxfile box.csv \
-     --sf-name unidock2 --sample-num 500 --max-iter 10 --resultpath out/ --seed 42 --json
+     --sf-name unidock2 --gpus all --batch-size auto --sample-num 500 --max-iter 10 \
+     --resultpath out/ --seed 42 --json
 ```
 
 Use the `cpu` image and `--sf-name vina` to run the same loop on CPUs.
 
 ### Image tags
 
-Images are published on every push to `main` and on `v*` tags.
+A push to `main` updates `cpu`, `gpu` and `latest`. Only a release tag matching the version
+in `pyproject.toml` (for example `v0.1.0`) publishes the versioned images.
+Both kinds of push publish the corresponding commit tags.
 
 | Tag | Contents |
 |---|---|
 | `cpu`, `latest` | Vina 1.2.7 and active learning (about 2 GB) |
-| `gpu` | Everything in `cpu` plus Uni-Dock2 0.6.3 (`cuda13` build) (about 6 GB) |
+| `gpu` | Everything in `cpu` plus Uni-Dock2 0.6.3 (`cuda13` build), about [4 GB of files inside the container](docs/engines.md#54-gpu-イメージのベースは素の-ubuntu-にした実測で決定) |
 | `cpu-0.1.0`, `gpu-0.1.0` | A specific ankyra version |
 | `cpu-<sha>`, `gpu-<sha>` | A specific commit (short SHA) |
 
@@ -167,19 +172,12 @@ uv run ankyra doctor --json
 
 Meeko, which turns molecules into PDBQT files for Vina, is installed as a Python dependency.
 
-Uni-Dock2 is distributed as a conda package pinned to Python 3.10. ankyra calls it as an external
-command, so it can live in its own environment. Add that environment's `bin` directory to the
-**end** of `PATH` so its many executables do not hide system tools:
-
-```bash
-micromamba create -y -p "$HOME/ud2" -c http://quetz.dp.tech:8088/get/baymax -c conda-forge \
-  "unidock2=0.6.3=cuda13_py310_2" "python=3.10"
-export PATH="$PATH:$HOME/ud2/bin"
-unidock2 --version                                 # unidock2 0.6.3
-```
-
-The channel is plain HTTP only. [docker/Dockerfile](docker/Dockerfile) checks the sha256 of the three
-packages that come from it. The details are in [docs/engines.md](docs/engines.md) §2.1.
+Uni-Dock2 runs as an external command in its own Python 3.10 environment. If you already have
+a verified installation, append its `bin` directory to `PATH` and check `unidock2 --version`.
+For a new installation, follow the GPU stage in [docker/Dockerfile](docker/Dockerfile).
+It downloads three packages over plain HTTP, checks their pinned SHA256 hashes and installs
+those same archives from a local channel. The other dependencies come from conda-forge
+over HTTPS. See [docs/engines.md](docs/engines.md) §2.1.
 
 ## Commands
 
@@ -203,17 +201,23 @@ Options shared by most commands:
 | `--dry-run` | Show the resolved settings, the planned commands and an estimate without running anything |
 | `--resume` | (`dock`, `al`) Skip work that is already finished in the output directory |
 
-Important `dock` options:
+`dock` and `prep ligands` also accept `--max-failure-rate` (default 1.0). When the failure
+rate among newly completed compounds exceeds the limit, ankyra stops submitting work,
+collects in-flight results and exits with code 3. Check `failure_rate_exceeded` and
+`n_unprocessed` in the JSON result. Starting `dock` or `al` without `--resume` resets prior progress.
+
+### Important `dock` and `al` options
 
 | Option | Engine | Meaning |
 |---|---|---|
-| `--engine` / `--sf-name` | both | `vina` or `unidock2` (`unidock` is an alias) |
-| `--exhaustiveness`, `--num-modes` | both | Search effort and number of poses |
+| `--sf-name` (also `--engine` for `dock`) | both | `vina` or `unidock2` (`unidock` is an alias) |
+| `--exhaustiveness` (`--n-repeat` for `al`), `--num-modes` | both | Search effort and number of poses. Defaults are 8 and 9 for Vina, 512 and 10 for Uni-Dock2 |
 | `--workers`, `--cpu-per-worker` | Vina | Number of parallel processes (default: number of physical cores) and threads per process (default 1) |
 | `--gpus` | Uni-Dock2 | `all` (default), device numbers such as `0,1`, or a count such as `2`. `0` means device 0. Inside `CUDA_VISIBLE_DEVICES` the value refers to the visible devices only |
-| `--batch-size`, `--max-batch-size`, `--vram-fraction` | Uni-Dock2 | `auto` (default) or a fixed upper limit for the batch size, the maximum batch size, and the share of GPU memory to use (default 0.9) |
+| `--batch-size`, `--max-batch-size`, `--vram-fraction` | Uni-Dock2 | `auto` (default) or a fixed upper limit for the batch size, the maximum batch size, and a target VRAM fraction for sizing batches on each GPU (default 0.9, no hard memory limit) |
 | `--template-sdf`, `--core-atom-mapping`, `--min-core-atoms` | Uni-Dock2 | Template docking |
 | `--is-dump` | both | Save pose files |
+| `--cache-dir`, `--no-cache` | both | Choose or disable the receptor and GPU batch caches |
 
 The full reference, including every `al` option, is in [docs/cli.md](docs/cli.md).
 
@@ -265,7 +269,7 @@ colors or prompts, and nothing waits for input.
 | 0 | Every compound succeeded |
 | 1 | Unexpected failure |
 | 2 | Invalid arguments or configuration |
-| 3 | Some compounds failed. The rest succeeded and the results are written |
+| 3 | One or more compounds failed. Results for completed work are available |
 | 4 | The environment is missing something (no engine, no GPU, an unwritable cache, …) |
 
 **Errors are one line of JSON on stderr.** `code` is a stable identifier you can branch on, and
@@ -315,14 +319,16 @@ model on the scores it has, and uses the model to choose what to dock next.
 1. **Starting values.** One random number is drawn per compound, in the order of the rows, and
    used as its starting score, prediction and uncertainty. Compounds from `--initial-libpath` start at -3.0 and are always
    docked in the first cycle. Compounds from `--restart-path`, a CSV of earlier docking results,
-   start from their docking score.
+   start from their docking score. A repeated ID with matching SMILES is used once.
+   The restart list takes priority over the initial list, then the main list.
+   Conflicting SMILES for one ID cause an error.
 2. **Selection.** The undocked compounds are sorted by predicted score, lowest (best) first. The
    first `top_n = int((0.5 + 0.5 × r) × n)` of them are taken, where `r` is a fresh random number
    and `n` is `--sample-num`. The rest of the `n` places go to the compounds with the highest
    uncertainty. So every cycle mixes exploitation and exploration.
 3. **Filtering.** Compounds that RDKit cannot read, embed in 3D or briefly optimise with MMFF,
    and compounds with elements other than C, H, O, N, F, P, S, Cl and Br, are dropped and counted.
-4. **Docking** with Vina or Uni-Dock2. `--n-repeat` is passed to the engine as exhaustiveness.
+4. **Docking** with Vina or Uni-Dock2. `--n-repeat` sets exhaustiveness (default 8 for Vina, 512 for Uni-Dock2).
 5. **Training.** Scores outside the range given by `--min-score-cutoff` and `--max-score-cutoff`
    (-20 and 0 by default, ends excluded) are left out of training. 20% of the docked compounds are
    held out for evaluation, and the rest are split into three folds. Three LightGBM models are
@@ -336,9 +342,9 @@ A few behaviours worth knowing:
 
 - If a cycle has too few docked compounds for LightGBM, the loop does not stop. That cycle is
   marked `"trained": false` in `cycles[]` and the previous predictions are kept.
-- `--resume` continues from `al_state.json` and does not redo finished cycles. Only `--max-iter`
-  and `--resultpath` may change between runs. Other changes are rejected with exit code 2 and a
-  list of the changed settings.
+- `--resume` requires `al_state.json`, saved before the first selection and after each completed
+  cycle. You can increase `--max-iter`. Missing state or incompatible settings cause exit code 2.
+  To resume an older file format, use the previous version or start a fresh run in a new directory.
 - Model training uses `OMP_NUM_THREADS=8` unless you set it yourself. Without a limit LightGBM uses
   every core and was measured to be about 750 times slower ([docs/model.md](docs/model.md) §3.6).
 
@@ -358,7 +364,7 @@ of random-number calls. See [PLAN.md](PLAN.md) §4.
 
 - **`--seed 0` does not make Vina reproducible.** Vina 1.2.7 picks a random seed when it receives
   0, and the same happens when `--seed` is omitted. ankyra passes the value through unchanged,
-  sets `engine_settings.seed_is_auto` to `true` and logs a warning. Use a non-zero seed.
+  sets `engine_settings.seed_is_auto` to `true` and logs a warning. Use a positive seed. Negative values are rejected.
 - Different versions of `optuna`, `lightgbm`, `scikit-learn`, `numpy` or `rdkit` change the
   numbers. Versions are pinned in `uv.lock`.
 - The tuning method is part of the specification and is not changed to make predictions
@@ -400,16 +406,15 @@ uv run ruff check .
 uv run mypy                # strict mode, settings in pyproject.toml
 ```
 
-Tests that need hardware or external data are marked:
+Test markers indicate hardware or runtime requirements.
 
 | Marker | Needs |
 |---|---|
 | `gpu` | One GPU with Uni-Dock2 |
 | `multigpu` | Two or more GPUs with Uni-Dock2 |
 | `slow` | Real Vina and real model training (3 tests, about 23 seconds) |
-| `legacy_compare` | Reference CSVs that are not in the repository (skipped by default) |
 
-CI runs `uv run pytest -m "not gpu and not multigpu and not legacy_compare"`.
+CI runs `uv run pytest -m "not gpu and not multigpu"`.
 The `slow` tests are **skipped silently** when `vina` or Meeko's `mk_prepare_receptor.py` and
 `mk_prepare_ligand.py` are not on `PATH`, so check `PATH` if you want them to run.
 

@@ -44,10 +44,6 @@ dependencies = [
   "nvidia-ml-py>=12.535",
 ]
 
-[project.optional-dependencies]
-# 複数ノードで回す場合のみ。必須依存にはしない（PLAN.md 判断9）。
-ray = ["ray>=2.30"]
-
 [project.scripts]
 ankyra = "ankyra.cli:main"
 
@@ -72,7 +68,6 @@ markers = [
   "gpu: GPU を1枚使うテスト",
   "multigpu: GPU を2枚以上使うテスト",
   "slow: 実際のモデル学習やエンジン実行を伴う遅いテスト",
-  "legacy_compare: 既存実装の出力CSVと照合するテスト（既定で skip）",
 ]
 addopts = "-ra --strict-markers"
 filterwarnings = [

@@ -2,9 +2,6 @@
 
 利用者は人間ではなく AI エージェントである。この文書は、**機械が読むための約束**を定める。
 
-> この文書は実装の進行に合わせて書き足す。現時点で実装済みのコマンドは `doctor` と `schema`。
-> `prep` / `dock` / `al` は段階2・3・7で実装し、そのときにここへ追記する。
-
 ---
 
 ## 1. すべてのコマンドが守る規約
@@ -24,7 +21,7 @@
 | 0 | 全件成功 |
 | 1 | 想定外の失敗 |
 | 2 | 引数の誤り |
-| 3 | 一部の化合物が失敗（残りは成功、結果は出力済み） |
+| 3 | 化合物の失敗あり（途中停止も含む。処理済みの結果は出力済み） |
 | 4 | 実行環境の不足（エンジンが無い、GPU が無い など） |
 
 この値は変えない。AI エージェントが分岐に使うためである。
@@ -60,7 +57,8 @@
 
 - 上限が発火しない限り、上限を置いても結果は変わらない（実測でビット単位の一致）。
 - 上限が発火すると、打ち切り位置が機械の速さで変わるので**結果が機械に依存する**。
-- そのため試行回数を数えて**発火を検出し、発火したら警告を出して出力に残す。**
+- そのため fold ごとの経過時間を上限と比較し、到達したら警告と `cycles[].budget_fired` を残す。
+  試行回数だけで打ち切りと判定しない。
   発火した実行について再現性を主張してはいけない。
 
 実測値は `docs/model.md` §3.5・§3.7 にある。
@@ -69,6 +67,28 @@
 
 - **スネークケースとケバブケースの両方を受け付ける**（`--log-format` と `--log_format` は同じ）。
 - **省略形は受け付けない。** `--js` は `--json` の略として通らない。機械が使うので曖昧さを残さない。
+
+### 1.6 `--max-failure-rate`（`prep ligands` と `dock`）
+
+0 以上 1 以下の割合を指定する。既定は 1.0 で、全件処理を試みる。`al` は対象外。
+
+- 今回結果が確定した件数のうち、失敗した件数の割合が上限を**超えた時点**で新規投入を止める。
+  前処理の失敗も数える。`--resume` で再利用した結果は分母と分子の両方から除く。
+- 実行中の結果は回収する。完了した分だけをファイルに書き、終了コード3を返す。
+  `dock` は `progress.jsonl` を使って未処理分を再開できる。
+- JSON の `failure_rate_exceeded` は上限超過の有無、`n_unprocessed` は未処理件数を示す。
+  上限以下でも、失敗が1件以上あれば終了コードは3になる。
+
+### 1.7 `--dry-run`（`dock` と `al`）
+
+入力、ボックス、指定された参照 SDF と原子対応を検証し、解決後の `settings`、
+`n_targets`、予定コマンド例 `planned_commands`、所要時間の概算 `estimated_seconds` を返す。
+出力先、ログ、キャッシュや実行記録は作らない。エンジンを起動せず、能動学習の
+フィンガープリント計算や乱数の消費も行わない。`al` の件数は前処理で除外される前の値。
+
+概算はドッキング部分だけを対象にする。Uni-Dock2 では GPU 枚数、バッチサイズ、
+探索条件に対応する実測値がないと `estimated_seconds` が `null` になる。理由は
+`estimate_reason` に入る（`docs/engines.md` §2.12）。
 
 ---
 
@@ -82,6 +102,11 @@
 
 実装上の約束として、コマンドライン引数の既定値はすべて `None` にしてある。
 これは「指定されていない」と「既定値を明示的に指定した」を区別するためである。
+
+`--config` の `log_format` と `json_output` も合成後の値を使う。省略できる項目の `null` は未指定と
+同じ扱いにする。ファイル名や `idcol` などの文字列項目に数値や真偽値を渡すとエラーになる。
+`gpus` と `batch_size` は整数でも指定できる。例えば YAML の `gpus: 2` は先頭の2枚を使い、
+`gpus: "2,"` は GPU 番号2だけを使う。
 
 ### 2.1 知らない設定項目はエラーにする
 
@@ -99,7 +124,8 @@
 
 ### 3.1 `--seed` で再現するもの、しないもの
 
-`--seed` はすべてのコマンドにある。指定すると `numpy.random.seed()` を呼ぶ。
+`--seed` はすべてのコマンドにある。0 以上 2147483647 以下の整数を受け付ける。
+能動学習の新規実行では指定した値で `numpy.random.seed()` を呼ぶ。
 
 **能動学習の予測値と選択は、`--seed` を固定しても再現しない。** 以前ここには
 「再現する」と書いていたが、**実測で否定された**（`docs/model.md` §3.8）。
@@ -107,7 +133,7 @@
 
 | 対象 | 再現するか | 根拠 |
 |---|---|---|
-| ドッキングのスコア（`Docking` 列） | **する** | Vina は同じ入力・同じシードで同じ値を返す。`--resume` の検査でも実測で一致 |
+| ドッキングのスコア（`Docking` 列） | **する** | Vina は同じ入力・同じ正のシードで同じ値を返す。`--resume` の検査でも実測で一致 |
 | エラー化合物の除去 | **する**（`--seed` 指定時） | RDKit の3次元座標生成に同じ種を渡す |
 | 化合物の選択に使う乱数 | **する** | 本ツールが引くのは2箇所だけで、3.3.6 の経路は乱数を消費しない（実測） |
 | 予測値 `Predict` と不確実性 `Confidence` | **しない** | **Optuna の LightGBM Tuner が `optuna_seed` を固定しても決定的でない**（実測。20回中5回、最大 0.073 kcal/mol の差） |
@@ -187,9 +213,12 @@ ankyra doctor [--json] [--workdir DIR] [--config FILE] [--log-format {text,json}
 終了コードは、`required` の検査がすべて通り、**かつ少なくとも一方のエンジンが使える**なら 0。
 そうでなければ 4。
 
-`capabilities` は正直に答える。たとえば Vina は PDBQT しか受け取らないので、
-Meeko も Open Babel も無ければ `vina` は `false` になる（バイナリがあっても
-SMILES から計算できないため）。
+`capabilities.vina` には Vina 本体、配位子変換用の Meeko、受容体変換用の
+`mk_prepare_receptor.py`、`mk_prepare_receptor`、`obabel` のいずれかが必要。
+`checks` の `prepare_receptor` はこの受容体変換の可否を示す。
+能動学習の依存は `optuna_integration.lightgbm` の import まで確認する。
+`gpus` には `CUDA_VISIBLE_DEVICES` で見える GPU だけを含める。
+空文字列のときは GPU が0枚になり、`capabilities.unidock2` は `false` になる。
 
 ### 4.2 `ankyra prep receptor`
 
@@ -207,6 +236,7 @@ ankyra prep receptor --pdb FILE [--format {pdbqt,dms}] [--cache-dir DIR]
 | `--no-cache` / `--force` | キャッシュを使わない / 無視して作り直す |
 | `--timeout` | 外部コマンドを待つ上限（秒、既定 3600） |
 
+キャッシュは入力の内容、出力形式、変換ツールとその版で区別する。
 既に目的の形式のファイルを渡した場合は何もせず素通しする。
 DMS は Uni-Dock2 では「準備済み」として扱われ、受容体の前処理が飛ぶ
 （`docs/engines.md` §2.11 に実測値がある）。
@@ -232,8 +262,8 @@ ankyra prep ligands --libpath FILE [--format {pdbqt,sdf}] [--idcol NAME]
 ドッキング結果を化合物に戻す鍵になるので、ID に記号が含まれていてファイル名を
 変える必要があった場合も、別の ID が同じ名前にならないようにしている。
 
-エラー化合物（`PLAN.md` 3.3.4）は理由つきで `failed` に出て、**残りは処理を続ける。**
-1件でも失敗したら終了コードは 3 になる。
+エラー化合物は理由つきで `failed` に出る。PDBQT への変換失敗は `pdbqt_failed`、
+SDF の書き出し失敗は `sdf_failed` になる。
 
 ### 4.4 `ankyra dock`
 
@@ -243,6 +273,8 @@ ankyra dock --engine {vina,unidock2} --pdb FILE --libpath FILE
             [--resultpath DIR] [--idcol NAME] [--exhaustiveness N] [--num-modes N]
             [--workers N] [--cpu-per-worker N]          # Vina
             [--gpus SPEC] [--batch-size auto|N] [--max-batch-size N]  # Uni-Dock2
+            [--vram-fraction R] [--cache-dir DIR] [--no-cache]
+            [--template-sdf FILE] [--core-atom-mapping FILE] [--min-core-atoms N]
             [--is-dump] [--resume] [--seed N] [--max-failure-rate R] [--dry-run] [--json]
 ```
 
@@ -251,10 +283,13 @@ ankyra dock --engine {vina,unidock2} --pdb FILE --libpath FILE
 
 | 引数 | 意味 |
 |---|---|
-| `--exhaustiveness` / `--num-modes` / `--cpu-per-worker` | **独立した引数である。** 既存実装では1つにまとまっていた |
+| `--exhaustiveness` / `--num-modes` / `--cpu-per-worker` | 探索の強さ、ポーズ数、1プロセスのスレッド数。Vina の既定は 8、9、1。Uni-Dock2 の既定は 512、10 で、スレッド数は対象外 |
 | `--workers` | 同時に走らせるプロセス数（既定は物理コア数）。Vina のみ |
 | `--gpus` | `all`（既定）/ `0,1` のような番号 / 枚数の数値。Uni-Dock2 のみ |
-| `--batch-size` | `auto`（既定、実測して調整）か整数。**整数を指定するとその値が上限**になり、自動拡大しない（VRAM の見積りを超えないため）。Uni-Dock2 のみ |
+| `--batch-size` | `auto`（既定）か正の整数。整数は初期値の指定と上限を兼ねる。Uni-Dock2 のみ |
+| `--max-batch-size` | バッチ件数の上限（既定 2048）。Uni-Dock2 のみ |
+| `--vram-fraction` | バッチ件数の目安に使う GPU メモリの割合（0 より大きく 1 以下、既定 0.9）。Uni-Dock2 のみ |
+| `--cache-dir` / `--no-cache` | 受容体と GPU 投入件数のキャッシュの場所を指定する、または両方を無効にする |
 | `--template-sdf` | テンプレートドッキングの参照化合物（Uni-Dock2 のみ。Vina に渡すと終了コード2） |
 | `--core-atom-mapping` | 共通骨格の原子対応を手で指定する JSON（既定は自動） |
 | `--min-core-atoms` | 共通骨格とみなす最小の重原子数（既定は参照化合物の重原子数の半分、下限6） |
@@ -266,13 +301,23 @@ ankyra dock --engine {vina,unidock2} --pdb FILE --libpath FILE
 
 - `--gpus 0,1` → 0番と1番
 - `--gpus 2` → 先頭から2枚
+- `--gpus 2,` → 2番だけ（末尾のカンマで番号指定であることを明示できる）
 - `--gpus 0` → **0番**（「0枚」という指定は常に無意味なので、番号としか読めない）
 
 親プロセスに `CUDA_VISIBLE_DEVICES` が設定されている場合、**その範囲の中だけで
 解釈する**（`nvidia-smi` はこの環境変数を見ないので、絞らないと許可されていない
 GPU に計算を投げる）。UUID で指定されている場合も `nvidia-smi` に問い合わせて
 番号に直す。**解決できない指定は、全GPUに広げずに終了コード4で止める。**
-- `--gpus 0,` → 0番だけ（末尾のカンマで番号指定であることを明示できる）
+
+投入件数は GPU と重原子数の区分ごとに独立して決める。GPU ごとの総メモリ量に
+`--vram-fraction` を掛けた量と、空き容量の小さい方を目安に初期値と上限を調整する。
+GPU のメモリ使用量を直接制限する機能はない。成功時には増やし、メモリ不足なら
+件数を半減させて再分割する。配位子に起因すると判別できた一括失敗も再分割して切り分ける。
+`SIGINT`、`SIGTERM` 時は実行中の子プロセスも停止する。
+
+`--core-atom-mapping` は化合物 ID をキーとする辞書か、`--libpath` の行順に対応する
+一覧で指定する。一覧中の `null` は自動計算を示す。`al` の初期リストにだけある化合物には
+辞書で指定する。除外やバッチ分割があっても ID ごとの対応は変わらない。
 
 **テンプレートドッキングは、参照化合物を実行前に検証する。** 1分子だけか、
 3次元座標を持つか（2D 構造でないか）、受容体のボックス内にあるか。
@@ -296,6 +341,11 @@ Vina はプロセス並列が `--batch` より速いことを実測で確認し�
 | `poses/` | `--is-dump` のときのポーズファイル |
 
 `Docking` 列は最良スコアで、**失敗は空欄**にする（能動学習側で NaN として読む）。
+`--resume` を付けない新規実行では、既存の進捗ファイルを初期化する。`--resume` のときは、
+今回の入力にない ID を無視し、入力にある ID は SMILES、原子対応、受容体、ボックス、
+探索条件、ポーズ保存の有無などを照合する。中断で書きかけの末尾行は読み飛ばす。
+途中行の破損、設定不一致、旧形式の履歴は `resume_config_mismatch`（終了コード2）になる。
+旧形式のまま続行するには以前の版を使う。新規実行には別の出力先を指定する。
 
 #### 失敗した化合物をやり直す（`--retry-failed` は作らない）
 
@@ -306,7 +356,7 @@ Vina はプロセス並列が `--batch` より速いことを実測で確認し�
 
 ```bash
 # 1. 失敗した化合物の ID を結果の JSON から取り、SMILES は**元の化合物リスト**から引く
-#    （前処理の段階で落ちた化合物は docking_results.csv に行が無いため）
+mkdir -p out
 ankyra dock ... --libpath compounds.csv --resultpath out/ --json > out/result.json
 python3 -c "
 import csv, json
@@ -340,7 +390,7 @@ ankyra dock ... --libpath retry.csv --resultpath retry_out/
 | エンジン | 入る鍵 |
 |---|---|
 | `vina` | `engine` `exhaustiveness` `num_modes` `cpu_per_worker` `workers`（**実際に立てたプロセス数**） |
-| `unidock2` | `engine` `exhaustiveness` `num_pose` `search_mode` `template_docking` `gpus`（**実際に使った番号**） `batch_size` `initial_batch_size` `max_batch_size` |
+| `unidock2` | `engine` `exhaustiveness` `num_pose` `search_mode` `template_docking` `gpus`（**実際に使った番号**） `batch_size` `initial_batch_size` `initial_batch_sizes`（GPU 別） `max_batch_size` `vram_fraction` |
 
 `vina` の場合は `seed`（エンジンに渡した値）と `seed_is_auto` も入る。
 **`seed_is_auto` が真なら、その実行は再現しない**（`--seed` 省略または `--seed 0`。
@@ -372,7 +422,10 @@ ankyra al --libpath FILE --pdb FILE
           [--max-score-cutoff F] [--min-score-cutoff F]
           [--degrees N] [--nbits N] [--idcol NAME] [--resultpath DIR]
           [--sf-name {vina,unidock2}] [--is-dump] [--debug] [--eps F]
-          [--template-sdf FILE] [--seed N] [--resume] [--dry-run] [--json]
+          [--workers N] [--cpu-per-worker N] [--num-modes N]
+          [--gpus SPEC] [--batch-size auto|N] [--max-batch-size N] [--vram-fraction R]
+          [--template-sdf FILE] [--core-atom-mapping FILE] [--min-core-atoms N]
+          [--cache-dir DIR] [--no-cache] [--seed N] [--resume] [--dry-run] [--json]
 ```
 
 | 引数 | 既定 | 意味 |
@@ -381,7 +434,7 @@ ankyra al --libpath FILE --pdb FILE
 | `--pdb` | （必須） | 受容体PDB |
 | `--initial-libpath` | なし | 初期化合物リスト。**1サイクル目に必ずドッキングする** |
 | `--restart-path` | `Skip` | 既にドッキング済みのCSV。`Skip` で無効 |
-| `--n-repeat` | 8 | ドッキングの反復回数。**Vina の `--exhaustiveness` に対応する** |
+| `--n-repeat` | Vina 8、Uni-Dock2 512 | `dock` の `--exhaustiveness` に対応する |
 | `--sample-num` | 100 | 1サイクルあたりのドッキング化合物数 |
 | `--max-iter` | 10 | 最大サイクル数 |
 | `--max-score-cutoff` / `--min-score-cutoff` | 0.0 / -20.0 | 学習に使うスコアの範囲（両端を含めない） |
@@ -390,10 +443,12 @@ ankyra al --libpath FILE --pdb FILE
 | `--is-dump` | 偽 | ポーズファイルを保存する |
 | `--eps` | — | **廃止済み。受け付けるが無視する** |
 
-**`--n-repeat` と `--exhaustiveness` の対応**: 既存実装では `exhaustiveness` と
-`--cpu` と `num_modes` が1つの引数（`n_repeat`）に連動していた。新実装では3つを
-独立させたうえで、能動学習から呼ぶときは `--n-repeat` を `--exhaustiveness` に
-対応させる（従来と同じ値になる）。`--cpu` と `num_modes` は連動させない。
+`--n-repeat` を明示した場合は指定値を探索の強さに使う。ポーズ数、CPU・GPU の並列数、
+バッチ、テンプレート、キャッシュの指定と既定値は §4.4 と同じ。
+
+リスト間で ID と SMILES が同じ化合物は `--restart-path`、`--initial-libpath`、`--libpath` の順に
+優先して1件にまとめる。再開用リストにある化合物を再度ドッキングしない。
+同じ ID に異なる SMILES がある場合は終了コード2で拒否する。
 
 #### `--initial-libpath` は初回に全件計算する
 
@@ -420,7 +475,7 @@ ankyra al --libpath FILE --pdb FILE
 0 を別の値にすり替えると、利用者が指定した種と実際に使われた種が食い違う。
 **自動シードになる条件は2つある。** `--seed` を指定しない場合と、`--seed 0` の場合。
 どちらも出力の `engine_settings.seed_is_auto` が真になり、警告も出る。
-**0 以外の整数を指定すれば** Vina は決定的である。
+**正の整数を指定すれば** Vina は決定的である。
 能動学習側の乱数（`numpy.random.seed(0)`）は 0 でも問題なく働くので、
 影響するのは Vina のドッキングのスコアだけである。
 
@@ -447,30 +502,24 @@ ankyra al --libpath FILE --pdb FILE
 
 #### `--resume`（再開）
 
-前回の実行が書いた `al_state.json` から続ける。**完了したサイクルをやり直さない。**
+`--resume` を付けない新規実行は以前の進捗を引き継がない。再開に使う `al_state.json` は
+初回の選択前（`cycle=0`）と、各サイクルの完了時に書く。
 
-- 状態ファイルは**1サイクルが完全に終わってから**書く（3.3.7 の10段の外側）。
-  サイクルの途中で落ちた場合は状態が1つ前のままなので、**そのサイクルを丸ごと
-  やり直す。** ドッキングは化合物1件ごとのキャッシュから返るので再計算にはならないが、
-  学習はやり直す。
-- 中身は サイクル番号・計算済み化合物・未計算化合物・`chart` の累積行・
-  初期リスト件数・乱数状態・再開の可否に効く設定。**`pickle` は使わない**（JSON のみ）。
-- **`FP` は保存しない。** SMILES から作り直す（100万件×2048ビットで 8 GB になる）。
-  そのため `--degrees` と `--nbits` が変わっていたら再開を拒否する。
-- **設定が変わっていたら拒否し、どの項目が変わったかを出す**（終了コード2）。
-  変えてよいのは `--max-iter` と `--resultpath` だけである
-  （回す回数を増やして続けるのが再開の用途だから）。
-  比較する項目には `--min-core-atoms` も入る（**どの化合物が計算されるかを変える**ので、
-  下限を変えて再開すると旧条件で採点した結果が混ざる）。
-- 状態ファイルが無くても、**ドッキングの履歴があれば最初のサイクルから回しつつ
-  完了分を使い回す**（1サイクル目の途中で落ちた場合がこれ）。
-- **状態ファイルが無ければ拒否する**（終了コード2）。`chart_*.csv` から累積行を
-  復元すると、浮動小数が文字列を経由して劣化する。
+- `--resume` は最後に完了したサイクルの次から続ける。中断したサイクルの計算済み分は
+  `docking_progress.jsonl` から読み、学習はやり直す。1サイクル目の中断も同じ扱いにする。
+- 状態にはサイクル番号、計算済み・未計算の化合物、`chart` の累積行、初期・再開リスト件数、
+  失敗一覧、乱数状態、入力と設定を保存する。形式は JSON で、未定義の数値は `null` とする。
+  フィンガープリントは SMILES から復元する。
+- `--max-iter` は増やせる。結果に影響する設定（探索の強さ、ポーズ数、`--is-dump`、
+  `--min-core-atoms` など）と入力ファイルの内容を照合する。
+- `al_state.json` がなければ `resume_state_missing`、旧形式や設定の不一致は
+  `resume_config_mismatch` で終了する（いずれも終了コード2）。
+  旧形式の結果を引き継ぐには以前の版を使う。新規実行には別の出力先を指定する。
 
 再現性については §3.2（再現するのはドッキングのスコアまでで、`Predict` と `Confidence` は再現しない）。
 
-`Docking` が `NaN` の化合物（ドッキングが失敗したもの）は、相関係数などの集計から
-除くが、**計算済み化合物の一覧からは消さない。**
+ドッキング失敗は計算済み一覧に残る。相関係数などの集計には `Docking` と `Predict` の
+両方が有限な組だけを使う。
 
 #### 学習が失敗したとき
 
@@ -564,7 +613,7 @@ ankyra schema doctor     # 1つだけ
 機械が後から確かめられるようにするためのもの。
 
 解決後の設定全体、各エンジンの版、入力ファイルの SHA256、乱数シード、ホスト情報、
-GPU 情報、開始終了時刻、終了コードが入る。形は `ankyra schema run_manifest` で取れる。
+実際に使用した GPU の情報、開始時刻、終了時刻、終了コードが入る。GPU を使わない場合の `gpus` は空配列。形は `ankyra schema run_manifest` で取れる。
 
 ### 5.5 ログ
 
@@ -575,16 +624,3 @@ GPU 情報、開始終了時刻、終了コードが入る。形は `ankyra sche
 ```
 
 `--json` を付けたときは、標準エラー出力への出力を警告以上に絞る（進捗を出さない）。
-
----
-
-## 6. 段階3以降でここに追記する予定のもの
-
-- `prep receptor` / `prep ligands` の引数とキャッシュの場所（段階2）
-- `dock` の引数。`--workers` / `--cpu-per-worker` / `--exhaustiveness` / `--num-modes` の
-  独立した指定と自動判定の規則（段階3）
-- `--gpus` / `--batch-size` / `--max-batch-size` / `--vram-fraction`（段階4・5）
-- `--template-sdf` / `--core-atom-mapping` / `--min-core-atoms`（段階6）
-- `al` の引数（`PLAN.md` 3.2 の表のとおり）と、**`--n-repeat` を `--exhaustiveness` に
-  対応させる規則**（段階7）
-- `--max-failure-rate` の判定の時点、`--dry-run` の出力の形

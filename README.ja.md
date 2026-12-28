@@ -77,6 +77,8 @@ docker run --rm --user "$(id -u):$(id -g)" -e ANKYRA_CACHE_DIR=/work/.ankyra-cac
   "engine_settings": {"cpu_per_worker": 1, "engine": "vina", "exhaustiveness": 8,
                       "num_modes": 9, "seed": 42, "seed_is_auto": false, "workers": 5},
   "failed": [],
+  "failure_rate_exceeded": false,
+  "n_unprocessed": 0,
   "n_docked": 5,
   "n_failed": 0,
   "output": {"progress": "out/progress.jsonl", "results_csv": "out/docking_results.csv"},
@@ -108,19 +110,22 @@ docker run --rm --gpus all --user "$(id -u):$(id -g)" -e ANKYRA_CACHE_DIR=/work/
 docker run --rm --gpus all --user "$(id -u):$(id -g)" -e ANKYRA_CACHE_DIR=/work/.ankyra-cache \
   -v "$PWD:/work" ghcr.io/ytworks/ankyra:gpu \
   al --libpath library.csv --pdb receptor.pdb --boxfile box.csv \
-     --sf-name unidock2 --sample-num 500 --max-iter 10 --resultpath out/ --seed 42 --json
+     --sf-name unidock2 --gpus all --batch-size auto --sample-num 500 --max-iter 10 \
+     --resultpath out/ --seed 42 --json
 ```
 
 CPU で同じループを回すなら、`cpu` イメージと `--sf-name vina` を使う。
 
 ### イメージのタグ
 
-`main` への push と `v*` のタグで公開する。
+`main` への push で `cpu`、`gpu`、`latest` を更新する。版つきのイメージは、`pyproject.toml` の
+版と一致するリリースタグ（例 `v0.1.0`）を push したときだけ公開する。どちらの場合もコミットの
+短い SHA を付けたタグを公開する。
 
 | タグ | 中身 |
 |---|---|
 | `cpu`, `latest` | Vina 1.2.7 と能動学習（約 2 GB） |
-| `gpu` | `cpu` の全部に Uni-Dock2 0.6.3（`cuda13` ビルド）を足したもの（約 6 GB） |
+| `gpu` | `cpu` の全部に Uni-Dock2 0.6.3（`cuda13` ビルド）を足したもの（[コンテナ内のファイル容量は約 4 GB](docs/engines.md#54-gpu-イメージのベースは素の-ubuntu-にした実測で決定)） |
 | `cpu-0.1.0`, `gpu-0.1.0` | ankyra の版を固定する |
 | `cpu-<sha>`, `gpu-<sha>` | コミットを固定する（短い SHA） |
 
@@ -163,19 +168,11 @@ uv run ankyra doctor --json
 
 Vina 用に化合物を PDBQT にする Meeko は、Python の依存として一緒に入る。
 
-Uni-Dock2 は Python 3.10 固定の conda パッケージとして配布されている。ankyra は Uni-Dock2 を
-外部コマンドとして呼ぶので、専用の環境に入れてよい。その環境の `bin` は `PATH` の**末尾**に足す
-（中に実行ファイルが大量にあり、前に置くと系の道具を隠してしまう）。
-
-```bash
-micromamba create -y -p "$HOME/ud2" -c http://quetz.dp.tech:8088/get/baymax -c conda-forge \
-  "unidock2=0.6.3=cuda13_py310_2" "python=3.10"
-export PATH="$PATH:$HOME/ud2/bin"
-unidock2 --version                                 # unidock2 0.6.3
-```
-
-チャンネルは平文 HTTP のみである。[docker/Dockerfile](docker/Dockerfile) では、そこから来る3つの
-パッケージの sha256 を照合している。詳細は [docs/engines.md](docs/engines.md) §2.1 にある。
+Uni-Dock2 は Python 3.10 の専用環境で外部コマンドとして動く。検証済みの環境があれば、
+その `bin` を `PATH` の末尾に足して `unidock2 --version` を確認する。新たに導入する場合は
+[docker/Dockerfile](docker/Dockerfile) の GPU 段を参照。平文 HTTP で配布される3書庫は
+固定した SHA256 と照合し、その書庫から作ったローカルチャンネルを使って導入する。
+残りの依存は HTTPS で conda-forge から取得する。詳細は [docs/engines.md](docs/engines.md) §2.1 を参照。
 
 ## コマンド
 
@@ -199,17 +196,23 @@ unidock2 --version                                 # unidock2 0.6.3
 | `--dry-run` | 何も実行せず、解決後の設定・実行予定のコマンド・見積りを出す |
 | `--resume` | （`dock`、`al`）出力先で完了済みの分をやり直さない |
 
-`dock` の主な引数:
+`dock` と `prep ligands` は `--max-failure-rate`（既定 1.0）を受け付ける。今回処理した
+化合物の失敗率が上限を超えると、新規投入を止めて実行中の結果を回収し、終了コード3で終わる。
+JSON の `failure_rate_exceeded` と `n_unprocessed` で超過の有無と未処理件数を確認できる。
+`dock` と `al` を `--resume` なしで実行すると、前回の進捗を初期化する。
+
+### `dock` と `al` の主な引数
 
 | 引数 | エンジン | 意味 |
 |---|---|---|
-| `--engine` / `--sf-name` | 両方 | `vina` か `unidock2`（`unidock` は別名） |
-| `--exhaustiveness`, `--num-modes` | 両方 | 探索の強さとポーズ数 |
+| `--sf-name`（`dock` では `--engine` も可） | 両方 | `vina` か `unidock2`（`unidock` は別名） |
+| `--exhaustiveness`（`al` は `--n-repeat`）、`--num-modes` | 両方 | 探索の強さとポーズ数。既定は Vina が 8 と 9、Uni-Dock2 が 512 と 10 |
 | `--workers`, `--cpu-per-worker` | Vina | 並列に走らせるプロセス数（既定は物理コア数）と、1プロセスのスレッド数（既定 1） |
 | `--gpus` | Uni-Dock2 | `all`（既定）、`0,1` のような番号、`2` のような枚数。`0` は0番の意味になる。`CUDA_VISIBLE_DEVICES` が設定されていれば、その範囲の中で解釈する |
-| `--batch-size`, `--max-batch-size`, `--vram-fraction` | Uni-Dock2 | 投入件数（`auto` が既定。整数を指定するとそれが上限になる）、投入件数の上限、GPU メモリのうち使ってよい割合（既定 0.9） |
+| `--batch-size`, `--max-batch-size`, `--vram-fraction` | Uni-Dock2 | 投入件数（`auto` が既定。整数を指定するとそれが上限になる）、投入件数の上限、GPU ごとの投入件数の目安となるメモリ割合（既定 0.9。使用量の上限は保証しない） |
 | `--template-sdf`, `--core-atom-mapping`, `--min-core-atoms` | Uni-Dock2 | テンプレートドッキング |
 | `--is-dump` | 両方 | ポーズファイルを保存する |
+| `--cache-dir`、`--no-cache` | 両方 | 受容体と GPU 投入件数のキャッシュの場所を指定するか、無効にする |
 
 `al` の全引数を含む完全な仕様は [docs/cli.md](docs/cli.md) にある。
 
@@ -260,7 +263,7 @@ ankyra は、呼び出す側のプログラムに対して次のことを約束�
 | 0 | 全件成功 |
 | 1 | 想定外の失敗 |
 | 2 | 引数または設定の誤り |
-| 3 | 一部の化合物が失敗（残りは成功し、結果は出力済み） |
+| 3 | 化合物の失敗あり（処理済みの結果は出力済み） |
 | 4 | 実行環境の不足（エンジンが無い、GPU が無い、キャッシュに書けない など） |
 
 **エラーは標準エラー出力に1行の JSON で出る。** `code` は分岐に使ってよい安定した識別子で、
@@ -308,12 +311,14 @@ ankyra は、呼び出す側のプログラムに対して次のことを約束�
 1. **初期値。** 化合物リストの行の順に化合物1件につき1つの乱数を引き、スコア・予測値・不確実性の
    初期値にする。`--initial-libpath` の化合物は -3.0 から始まり、1サイクル目に必ずドッキングする。
    `--restart-path`（以前のドッキング結果の CSV）の化合物は、そのドッキングのスコアから始まる。
+   リスト間で ID と SMILES が同じなら再開用、初期、主リストの順に優先して1件にまとめる。
+   同じ ID の SMILES が異なるとエラーになる。
 2. **選択。** 未計算の化合物を予測スコアの低い（良い）順に並べ、先頭から
    `top_n = int((0.5 + 0.5 × r) × n)` 件を取る（`r` は新たに引いた乱数、`n` は `--sample-num`）。
    残りの枠は不確実性の大きい化合物で埋める。つまり毎サイクル、活用と探索を混ぜる。
 3. **除去。** RDKit で読めない、3次元座標を作れない、MMFF の短い最適化で例外が出る化合物と、
    C・H・O・N・F・P・S・Cl・Br 以外の元素を含む化合物を除き、件数を数える。
-4. **ドッキング。** Vina か Uni-Dock2 で計算する。`--n-repeat` はエンジンの exhaustiveness として渡す。
+4. **ドッキング。** Vina か Uni-Dock2 で計算する。`--n-repeat` は探索の強さを指定する（既定は Vina 8、Uni-Dock2 512）。
 5. **学習。** `--min-score-cutoff` と `--max-score-cutoff`（既定 -20 と 0。両端を含めない）の範囲外の
    スコアは学習に使わない。ドッキング済み化合物の20%を評価用に取り分け、残りを3つの fold に分ける。
    Morgan フィンガープリント（`--degrees`、`--nbits`）で LightGBM のモデルを3つ学習する。各モデルは
@@ -325,9 +330,9 @@ ankyra は、呼び出す側のプログラムに対して次のことを約束�
 
 - ドッキング済みの化合物が少なすぎて LightGBM が学習できないサイクルでも、ループは止まらない。
   そのサイクルは `cycles[]` で `"trained": false` になり、予測値は前のサイクルのまま残る。
-- `--resume` は `al_state.json` から続け、完了したサイクルをやり直さない。実行の間で変えてよいのは
-  `--max-iter` と `--resultpath` だけである。それ以外を変えると、変わった項目の一覧つきで
-  終了コード2で拒否する。
+- `--resume` には、最初の選択前と各サイクル終了時に保存した `al_state.json` が必要。
+  `--max-iter` は増やせる。状態がない場合や設定の不一致は終了コード2になる。
+  旧形式の結果を引き継ぐには以前の版を使う。新規実行には別の出力先を指定する。
 - モデルの学習は、利用者が設定していなければ `OMP_NUM_THREADS=8` で動く。上限を置かないと LightGBM が
   全コアを使い、約750倍遅くなることを実測している（[docs/model.md](docs/model.md) §3.6）。
 
@@ -346,7 +351,7 @@ ankyra は、呼び出す側のプログラムに対して次のことを約束�
 
 - **`--seed 0` では Vina は再現しない。** Vina 1.2.7 は 0 を受け取ると自分で乱数の種を選ぶ。
   `--seed` を省略した場合も同じである。ankyra は値を書き換えずにそのまま渡し、
-  `engine_settings.seed_is_auto` を `true` にして警告を出す。0 以外のシードを使うこと。
+  `engine_settings.seed_is_auto` を `true` にして警告を出す。正のシードを使うこと。負の値は受け付けない。
 - `optuna` / `lightgbm` / `scikit-learn` / `numpy` / `rdkit` の版が変わると数値は変わる。
   版は `uv.lock` で固定している。
 - パラメータ調整の方式は仕様の一部なので、予測を決定的にするために変えることはしない。
@@ -384,16 +389,15 @@ uv run ruff check .
 uv run mypy                # strict。設定は pyproject.toml にある
 ```
 
-機材や外部のデータが要るテストには印を付けている。
+機材や実行時間に応じてテストに印を付けている。
 
 | 印 | 必要なもの |
 |---|---|
 | `gpu` | Uni-Dock2 と GPU 1枚 |
 | `multigpu` | Uni-Dock2 と GPU 2枚以上 |
 | `slow` | 実物の Vina と実物のモデル学習（3件、約23秒） |
-| `legacy_compare` | リポジトリに入っていない照合用の CSV（既定で skip） |
 
-CI では `uv run pytest -m "not gpu and not multigpu and not legacy_compare"` を走らせる。
+CI では `uv run pytest -m "not gpu and not multigpu"` を走らせる。
 `slow` のテストは、`vina` と Meeko の `mk_prepare_receptor.py` / `mk_prepare_ligand.py` が `PATH` に無いと
 **黙って飛ばされる**。走らせたいときは `PATH` を確認すること。
 

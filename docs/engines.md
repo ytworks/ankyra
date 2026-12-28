@@ -201,13 +201,8 @@ unidock2-0.6.3-cuda13_py310_2.conda
            pdbfixer, pydantic, python_abi 3.10.* *_cp310, pyyaml, rdkit, scipy
 ```
 
-導入コマンド（実際に使ったもの）:
-
-```bash
-micromamba create -n ud2 \
-  -c http://quetz.dp.tech:8088/get/baymax -c conda-forge \
-  "unidock2=0.6.3=cuda13_py310_2" "python=3.10"
-```
+初期の測定では上記チャンネルを直接使用した。現在の導入には §2.1.1 の検証済み
+ローカルチャンネルを使用する。
 
 同時に入った主要パッケージ（実測）: `rdkit-2025.09.5-py310`、`ambertools_stable-22.5-py310`、
 `pdbfixer-1.12`、`mdanalysis-2.9.0`、`msys_viparr_lpsolve55-1.7.359`、`pathos-0.3.5`、`scikit-learn-1.7.2`。
@@ -225,17 +220,22 @@ msys_viparr_lpsolve55-1.7.359-py310h1eb418a_4.tar.bz2  ead5ba97f73aec73bdc987444
 ```
 
 3つとも直接 `curl` して自分で sha256 を計算し、repodata の値と一致することを確かめた。
-`docker/Dockerfile` の gpu 段はこの値を持っていて、導入の直前に照合する。
+`docker/Dockerfile` の gpu 段は固定した上記のハッシュと照合し、不一致なら導入前に停止する。
+`docker/build_channel.py` は検証済みの各書庫から `info/index.json` を抽出し、
+依存関係と SHA256 を含む `repodata.json` をローカルに作る。解決に使うチャンネルは
+この `file://` と HTTPS の conda-forge に限定する。3件は名前・版・ビルドを指定し、
+導入後には `conda-meta` にある取得元と SHA256 も検査する。
+平文 HTTP のチャンネルは最初の書庫の取得にだけ使う。
 
 #### 2.1.2 検証で**できなかった**こと2つ（どちらも実際に試した）
 
 段階8で Dockerfile を書くときに2回失敗した。どちらも同じ罠に当たる人が出るので記録する。
 
-1. **検証した手元のファイルから導入することはできない。**
+1. **書庫を直接引数に渡すと依存が解決されない。**
    `micromamba create -c conda-forge ./unidock2-0.6.3-cuda13_py310_2.conda python=3.10` は
    成功するが、**依存を解決しない**。入るのは 26 パッケージだけ（正しくは 199）で、
    `rdkit` も `ambertools_stable` も `openmm` も入らない。エラーも警告も出ないので、
-   壊れた unidock2 が黙って入る。**この方法は使ってはいけない。**
+   壊れた unidock2 が黙って入る。**このためローカルチャンネルを使う。**
 
 2. **導入後に `ud2` バイナリの sha256 を照合することはできない。**
    パッケージの `info/paths.json` が、この 37 MB のバイナリについて
@@ -251,7 +251,7 @@ msys_viparr_lpsolve55-1.7.359-py310h1eb418a_4.tar.bz2  ead5ba97f73aec73bdc987444
    ```
 
    **大きさは変わらない**（埋め草が長い文字列で確保されているため）。そこで Dockerfile は
-   導入後には大きさ（37,650,232 B）と `unidock2 --version` の出力だけを照合する。
+   書庫を照合し、導入後には大きさ（37,650,232 B）と `unidock2 --version` の出力も確認する。
 
 3. **`ud2` バイナリの実行は、組む側の機械に GPU が無いと試せない。**
    CUDA の driver 側のライブラリは実行時に差し込まれるものなので、ビルド中には無い。
@@ -551,7 +551,7 @@ PDB 経路では `tleap.in` / `tleap.log` / `receptor.prmtop` / `receptor.inpcrd
 **2枚で 1.65 倍になった。** そして**最良スコアは枚数に依らず同じ**である
 （結果が GPU の枚数に影響されないことの確認）。
 
-投入件数の自動調整は、初期 8 から 1.5 倍に広げて **12** を学習し、キャッシュに書いた:
+段階4・5の測定時には、初期 8 から 1.5 倍に広げて **12** を学習し、次のように記録した。
 
 ```json
 {
@@ -559,7 +559,10 @@ PDB 経路では `tleap.in` / `tleap.log` / `receptor.prmtop` / `receptor.inpcrd
 }
 ```
 
-鍵は（GPUモデル名、メモリ量、`search_mode`、化合物の大きさの区分、エンジン版）。
+鍵は GPU モデル名、メモリ量、`search_mode`、化合物の大きさの区分、エンジン版。
+現在は GPU と重原子数の区分ごとに投入件数を調整する。区分は 20 個までが `small`、
+35 個までが `medium`、50 個までが `large`、それ以上が `extra`。件数を明示した場合は
+自動調整の履歴を使わない。`--vram-fraction` は投入件数を決める目安である（`docs/cli.md` §4.4）。
 
 実行後に **ankyra の `ud2` プロセスは残っていない**ことを確認した
 （`ps -u $USER | grep 'bin/ud[2]'` が0件）。なお同じ機械では別プロジェクトが
@@ -612,8 +615,9 @@ n_docked=3/6  骨格で除去=3  最良=-7.763
    `OSError: File error: Bad input file <作業ディレクトリ>/tests/fixtures/reference.sdf`
    になった。`build_config` が全てのパスを `resolve()` する。
 2. **SDF は 2D 構造でも座標ブロックを持つ。** 「3次元座標があるか」を
-   `GetNumConformers()` で見るだけでは平坦な構造を通してしまう。
-   z 方向の広がりが 0 かどうかを見る。
+   `GetNumConformers()` だけでは判定できない。RDKit の `Is3D()` と座標の有限性を確認し、
+   全原子が同じ位置に重なる入力を拒否する。特定の軸上の広がりに依存せず、平面分子の
+   3D ポーズも受け付ける。SDF に 2D と明記された構造は、Z 座標が非ゼロでも拒否する。
 3. **入力の検証は、環境に依存する処理より前に行う。** 受容体の DMS 変換が
    参照化合物の検証より先だったため、unidock2 が無い環境では「エンジンが無い」
    が先に出て、参照化合物の不備という最も有用なエラーが隠れていた。
@@ -638,13 +642,14 @@ n_docked=3/6  骨格で除去=3  最良=-7.763
 | `pdbfixer` | conda-forge 1.12（ud2 環境に同梱された） |
 | **`adfr-suite`** | **conda-forge に存在しない。** `autodock-vina` も conda-forge に無い |
 | `reduce` | conda-forge に存在しない |
-| `micromamba` | 2.10.0。`https://micro.mamba.pm/api/micromamba/linux-64/latest` の tar.bz2 sha256 = `9a97976244929bbae28fb1fae504e74a3e7e6d1932870e3a03321f01b7fbd07b` |
+| `micromamba` | 2.10.0 ビルド 0（§5.2）。tar.bz2 の sha256 = `9a97976244929bbae28fb1fae504e74a3e7e6d1932870e3a03321f01b7fbd07b` |
 | `uv` | 0.13.10（`https://astral.sh/uv/install.sh` の sha256 = `51781aafe6950cc659f79873e1bdca55fbb9da6e0ef650bf98093a0f0aaaf453`） |
 | `optuna` / `optuna-integration` / `lightgbm` | 5.1.0 / 5.1.0 / 4.7.0 |
 
-ADFRsuite が conda に無いため、**受容体の PDBQT 化は Meeko 0.8 の `mk_prepare_receptor` を主経路**とし、
-水素が無い PDB には pdbfixer を前段に置く。ADFR の `prepare_receptor` は PATH にあれば使える任意経路に留め、
-Docker には入れない。
+受容体の PDBQT 化には Meeko の `mk_prepare_receptor.py` または `mk_prepare_receptor` を使う。
+どちらも見つからなければ Open Babel の `obabel` を使う。
+ADFRsuite の `prepare_receptor` と pdbfixer による前処理は対象外。
+Uni-Dock2 専用環境の pdbfixer は Uni-Dock2 自身の依存である。
 
 ### 3.1 Meeko は `gemmi` を宣言していないのに必要とする（実測）
 
@@ -741,15 +746,14 @@ Uni-Dock2 の CUDA ランタイム（`cuda-cudart` / `libcurand`）は conda-for
 
 ### 5.2 micromamba
 
-版のタグを指定した URL から取る。`latest` を指定すると中身が変わって sha256 が合わなくなる。
+2026-12-28 の再確認で、`micro.mamba.pm` の版だけを指定する URL は下の SHA256 と
+異なる書庫を返した。固定した SHA256 に一致する conda-forge のビルド 0 を直接取得する。
 
 ```
-https://micro.mamba.pm/api/micromamba/linux-64/2.10.0
+https://conda.anaconda.org/conda-forge/linux-64/micromamba-2.10.0-0.tar.bz2
   sha256 : 9a97976244929bbae28fb1fae504e74a3e7e6d1932870e3a03321f01b7fbd07b
   size   : 7317886
 ```
-
-確認日時点では `latest` と `2.10.0` の中身は同一だった（同じ sha256）。
 
 ### 5.3 `vina_split` は入れない
 
@@ -784,6 +788,11 @@ container toolkit が driver 側から差し込む。
 |---|---|---|---|---|
 | 替える前 | `nvidia/cuda:13.2.1-runtime-ubuntu24.04` | 6.2 GB | -7.622 | （基準） |
 | 替えた後 | `ubuntu:24.04` | **4.0 GB** | -7.622 | **完全に一致** |
+
+README の約 4 GB はコンテナ内のファイル容量の目安である。2026-12-28 の
+`linux/amd64` ビルドで、コンテナ内の `du -sx -B1 /` は 4,198,326,272 バイト、
+Docker Desktop の `docker image ls` は 6.24 GB と表示した。ホスト側の空き容量を
+見積もる場合は Docker の保存領域やビルドキャッシュも考慮する。
 
 替わりに、`nvidia/cuda` のイメージが設定していた環境変数2つを自分で設定する。
 

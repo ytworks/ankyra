@@ -34,7 +34,7 @@
 | GPU | **NVIDIA RTX PRO 6000 Blackwell Server Edition ×8枚**、各 97887 MiB、driver 595.99.02、CUDA 13.2 |
 | ディスク | / に 93 GB 空き（436G中322G使用） |
 | 導入済み | docker 29.6.1、PyYAML 6.0.1 |
-| **未導入** | uv、conda/micromamba/pixi、nvcc、vina、unidock2、obabel、Meeko、ADFR、rdkit、lightgbm、optuna、sklearn、numpy、pandas、pynvml、ray |
+| **未導入** | uv、conda/micromamba/pixi、nvcc、vina、unidock2、obabel、Meeko、ADFR、rdkit、lightgbm、optuna、sklearn、numpy、pandas、pynvml |
 
 10章により**GPU の検証は1枚と2枚のみ**。8枚あるが、テストは `CUDA_VISIBLE_DEVICES` で2枚に固定する。コードに 2 を定数として書かない。
 
@@ -117,14 +117,14 @@
 | `rdkit` | PyPI 2026.9.2（cp312 wheel あり）/ conda-forge 2026.09.3 | 両経路で導入可 |
 | `meeko` | PyPI 0.8.0 / conda-forge 0.8.0 | **配位子 PDBQT 化の第一選択** |
 | `openbabel` | conda-forge 3.2.1 | フォールバック（Gasteiger 電荷） |
-| `pdbfixer` | conda-forge 1.12 | 受容体の水素付加 |
-| **`adfr-suite`** | **conda-forge に無い**（`autodock-vina` も無い） | ADFR の `prepare_receptor` は **PATH にあれば使う任意経路**に格下げ |
+| `pdbfixer` | conda-forge 1.12 | Uni-Dock2 環境の依存。ankyra から直接は呼ばない |
+| **`adfr-suite`** | **conda-forge に無い**（`autodock-vina` も無い） | ADFR の `prepare_receptor` は対象外 |
 | `reduce` | conda-forge に無い | 使わない |
 | `micromamba` | conda-forge 2.10.0 | Docker の導入手段 |
 | `optuna` / `optuna-integration` / `lightgbm` | 5.1.0 / 5.1.0 / 4.7.0 | §3.3.6 の経路に使う |
 | `pynvml` / `nvidia-ml-py` | 13.0.1 / 13.615.71 | GPU メモリ取得 |
 
-**受容体 PDBQT 化の方針**（ADFR が conda に無いという実測事実による）：`mk_prepare_receptor`（Meeko 0.8）を主経路、水素が無い PDB には pdbfixer を前段に置く、どちらも使えなければ Open Babel。ADFR の `prepare_receptor` が PATH にあればそれを優先して使えるようにするが、Docker には入れない。
+**受容体 PDBQT 化の方針**  Meeko の `mk_prepare_receptor.py` または `mk_prepare_receptor`、無ければ Open Babel の `obabel` を使う。`doctor` でも同じ順に確認する。
 
 ### 1.5 optuna の経路（実測）
 
@@ -140,19 +140,19 @@
 | # | 判断 | 理由 |
 |---|---|---|
 | 1 | パッケージ名・コマンド名 `ankyra`。定義は `pyproject.toml` と `src/ankyra/__init__.py` の2箇所のみ | owner の決定。リポジトリ名に一致させ改名作業を無くす |
-| 2 | `requires-python = ">=3.10"` | unidock2 の配布が **py310 固定**という実測事実。CPU 側だけなら 3.12 でよいが、gpu イメージで同居させるため下限を 3.10 にする |
+| 2 | `requires-python = ">=3.10"` | unidock2 の配布が **py310 固定**という実測事実。Python 3.10 でも本体を実行できる。コンテナでは下記の2環境を分ける |
 | 3 | gpu イメージは micromamba の**単一 py3.10 env** に unidock2 と ankyra を同居。cpu イメージは py3.12 | 環境を1つにして PATH 問題を消す。ankyra は unidock2 を **import せず外部コマンドとして呼ぶ**ので、将来 env を分けても壊れない<br>**【段階8で訂正】env を分けた。** ankyra は `/opt/venv`（py3.12、`uv sync --frozen`）、unidock2 は micromamba の専用 env（py3.10）。同居させる理由は「PATH 問題を消す」だったが、実際に組んでみると同居の方が面倒だった: ankyra を py3.10 に落とすと `uv.lock` の解決がもう1系統必要になり、Uni-Dock2 の 199 パッケージ（rdkit / numpy / pandas を含む）と ankyra の依存が同じ env で衝突しうる。分ければ `unidock2` を PATH の**末尾**に足すだけで済み（ambertools 等の実行ファイルが系の道具を隠さない）、この判断が元から認めていた「import せず外部コマンドとして呼ぶ」が効く |
-| 4 | **CUDA 13 系**（unidock2 `cuda13_py310` + nvidia/cuda 13.x runtime ベース） | owner の決定。CUDA 12.0 向けビルドは sm_120 のコードを持たない可能性が高く、このホスト（Blackwell）で動かないおそれがある。指示書8章の「CUDA 12 系」からの逸脱はこの事実による |
+| 4 | **CUDA 13 系**（unidock2 `cuda13_py310` + Ubuntu 24.04 ベース、必要なライブラリは conda-forge から導入） | owner の決定。CUDA 12.0 向けビルドは sm_120 のコードを持たない可能性が高く、このホスト（Blackwell）で動かないおそれがある。指示書8章の「CUDA 12 系」からの逸脱はこの事実による |
 | 5 | Vina は**ビルド済みバイナリを subprocess で呼ぶ**。pip の python binding は使わない | 7.1 の「1化合物1プロセス、`--cpu 1`」設計と `doctor` の検査対象がバイナリであるため、2経路を持つ理由がない |
 | 6 | Uni-Dock2 は**常に YAML を全項目明示して書き出し `-cf` で渡す**（CLI フラグは使わない） | `num_pose`・テンプレート関連・`max_gpu_memory`・`compute_center` に CLI フラグが無い。「YAML に書かなかった項目は既定値」という仕様に対し、全項目明示が指示書5.2の要求 |
 | 7 | ~~`max_gpu_memory` と~~ `compute_center` を必ず明示設定する。**【段階0で訂正】`max_gpu_memory` は 0.6.3 の Python 層に存在しないため設定できない**（エンジン層にはあるが `unidock2 docking` 経由では届かない）。GPUメモリは「1回に渡す化合物の件数」でしか制御できない | `compute_center` 既定True は拘束モードで**ボックス中心を勝手に再計算する**ため、指定した中心が無視される危険がある（0.6.3 でも既定Trueを確認） |
 | 8 | ゴールデンテストは**偽のモデル**で数値を固定。実モデル経路は別テストで検査 | owner の決定。Tuner の探索は版とスレッド数で数値が動くため、実モデルでの数値固定は「同じ環境以外では必ず失敗するテスト」になる |
-| 9 | 並列は標準ライブラリ（`ProcessPoolExecutor`）。`ray` は任意追加依存で `--executor {process,ray}` のみ用意 | 指示書6.1・7.1 |
-| 10 | **乱数は `numpy.random` のグローバル状態のまま**。`--seed` は `numpy.random.seed()` を呼ぶのみ。専用の乱数列に隔離しない | owner の決定。3.3.1/3.3.3 の `numpy.random.rand()` と 3.3.9-3 の「グローバル状態に依存する」に忠実。**【段階1で訂正】私が提示した「引き換えに `--seed` を固定しても再現しない」という代償は実測により存在しないことが判明した。** 3.3.6 の学習経路は numpy も Python の乱数も一切消費しない（状態全体のハッシュで確認）。判断12 と併せれば、仕様どおりグローバル状態を使ったまま 6.2 の「`--seed` 指定時は再現する」を満たす。6.2 への例外は不要。`docs/model.md` §3.2 |
+| 9 | CPU 並列は標準ライブラリの `ProcessPoolExecutor` を使う | 単一ノードでの実行が対象 |
+| 10 | **乱数は `numpy.random` のグローバル状態のまま**。参照は `al/rng.py` に集約する | 選択時の乱数列を維持する。予測モデルの学習結果やそれに基づく選択の再現性は保証しない（`docs/model.md` §3.8） |
 | 11 | 並べ替えは**安定ソート**（`sorted`）を使う。`pandas.sort_values` の既定（quicksort、非安定）は使わない | 初期化合物リストは `Predict` が全件 `-3.0`、再開リストも同値が並ぶため**同値は例外でなく常態**。非安定ソートだと同じ入力で選択結果が変わり、3.3.9-2 のゴールデンテストが環境依存で壊れる。3.3.9 が決定性を要求している以上、安定ソート以外に選択肢がない |
-| 12 | **`train()` に `optuna_seed` を渡す**（3.3.6 に無い引数の追加。params 4つと callbacks 2つは変えない）。シード値は `run_manifest.json` に記録する。`show_progress_bar=False` と、fold ごとに新しい `study` を渡す | owner の決定。社内の既存実装（`ytworks/admetus`）も `optuna_seed` と `TPESampler(seed=...)` を渡し `sampler_seed` を記録している。渡さないと同じ環境・同じ版・同じデータでも予測値が実行ごとに変わる（実測で最大 0.202 kcal/mol）。LightGBM の学習自体はスレッド数に依存しないので、コア数の違う機械の間でも一致する。`study` を渡すのは試行回数（実測で65）を数えて `time_budget` の発火を検出するためで、`direction="minimize"` と `TPESampler(seed=optuna_seed)` で作れば結果はビット単位で同一であることを実測した。`docs/model.md` §3・§6 |
+| 12 | **`optuna_seed` を渡す**。fold ごとに新しい `study` を使い、試行回数を記録する | 試行回数が少なくても時間上限に達したとは限らない。経過時間も測定する（`docs/model.md` §3） |
 | 13 | **LightGBM の params は元実装の4つ＋「モデルを変えないと実測で確かめたつまみ」**（`max_bin: 2`、`deterministic: True`、`force_row_wise: True`、`seed`）。**`num_threads` は params に入れない**（owner の指示「num_thread はチューナーに任せて、設定不要」）。スレッド数は `OMP_NUM_THREADS` で決める | owner の指摘「finger print の違い以外は同じ」により、社内の既存実装（`ytworks/admetus`）と本ツールは**同じ元実装 `models.py` を仕様としている**ことが判明した（ADMETUS の `CLAUDE.md` 規則0「The reference implementation is the specification」、`base_params` の「The reference sets four things and nothing else」が 3.3.6 の4つと一致）。ADMETUS が足しているつまみを Morgan FP に似た 0/1 行列で実測し、**全て単独でも全部同時でも予測がビット単位で完全一致**することを確認した（最大差 0.000）。`max_bin: 2` は 0/1 列では損失が無くメモリだけ減る（100万件×2048ビットで効く）。`deterministic`/`force_row_wise` はスレッド数が違う機械の間でもビット一致させる。**スレッド数の扱いは別途必要である: 設定しないと全コアが使われ、1回の学習が 0.35 秒から 260 秒へ約750倍遅くなる（実測）。Optuna の Tuner は `num_threads` を設定しない（ソースに一度も現れず、渡さないと `booster.params` にキーが無い）。そこで params ではなく `OMP_NUM_THREADS` で決める。params に入れないまま環境変数だけで速度が出ること、かつ予測値が全ての場合で完全に一致することを実測した。既定は 8（実測で 2000〜8000 行のとき最速）で、利用者が設定していれば書き換えない。`docs/model.md` §3.6** `docs/model.md` §5.1・§3.6 |
-| 14 | **タイムアウトの既定は1時間以上**にする。外部コマンド（エンジンの実行、長い前処理）と、**予測モデルの `time_budget`（fold ごとに 21600 秒＝6時間）の両方を含む**。`--version` のような疎通確認だけは短くてよい | owner の指示（「time_budget も含む」）。**`time_budget` の既定は当初 3600 秒にしていたが、owner の実績「スクリーニングが進むと再学習で3時間以上かかることもあった」により 21600 秒に引き上げた**（1サイクル3時間を超えるなら 1 fold 1時間の上限は後半で確実に発火し、「発火させない」方針が崩れる）。ドッキングや前処理は本番規模では長時間かかるため、短いタイムアウトは正常な計算を殺す。`time_budget` については「上限は置くが発火させない」方針にする。**上限が発火しない限り、渡しても予測はビット単位で変わらない**（実測。3600 / 7200 / 渡さない の3通りで最大差 0.000）。発火すると機械の速さに依存するので（実測で最大差 1.148）、fold ごとに `study` を渡して試行回数を数え、**発火を検出したら警告を出して出力に残す**。1サイクルの上限は 3×21600 秒＝18時間で、「普通には絶対に届かない値」として選んでいる。段階7で、`num_threads` を明示した状態の実データでの所要時間を測って確定する（owner が見た3時間がスレッド数の崖を含んでいた可能性があるため）。`docs/model.md` §3.5・§3.7 |
+| 14 | **タイムアウトの既定は1時間以上**にする。外部コマンド（エンジンの実行、長い前処理）と、**予測モデルの `time_budget`（fold ごとに 21600 秒＝6時間）の両方を含む**。`--version` のような疎通確認だけは短くてよい | owner の指示（「time_budget も含む」）。**`time_budget` の既定は当初 3600 秒にしていたが、owner の実績「スクリーニングが進むと再学習で3時間以上かかることもあった」により 21600 秒に引き上げた**（1サイクル3時間を超えるなら 1 fold 1時間の上限は後半で確実に発火し、「発火させない」方針が崩れる）。ドッキングや前処理は本番規模では長時間かかるため、短いタイムアウトは正常な計算を殺す。`time_budget` については「上限は置くが発火させない」方針にする。**上限が発火しない限り、渡しても予測はビット単位で変わらない**（実測。3600 / 7200 / 渡さない の3通りで最大差 0.000）。発火すると機械の速さに依存するので（実測で最大差 1.148）、fold ごとの試行回数と経過時間を測定し、**上限到達を検出したら警告を出して出力に残す**。1サイクルの上限は 3×21600 秒＝18時間で、「普通には絶対に届かない値」として選んでいる。段階7で、`num_threads` を明示した状態の実データでの所要時間を測って確定する（owner が見た3時間がスレッド数の崖を含んでいた可能性があるため）。`docs/model.md` §3.5・§3.7 |
 
 ---
 
@@ -219,9 +219,8 @@ docker/{Dockerfile,compose.yaml}
 - 実モデル経路（3.3.6）は**別テスト**で担保する：`train_test_split` と `KFold` の引数、params 4つ、callbacks 2つが指定どおりの値で呼ばれたことを呼び出し記録で突き合わせ、3モデルが返ること、`Predict`=平均 / `Confidence`=標準偏差、pickle が3モデルのリストであること、`disable_default_handler()` が呼ばれること。小さなデータで1回だけ走らせる。
 - CLI 引数名は 3.2 の表と `cli.py` のテーブルが一致することをテストで検査する。
 - `chart` のヘッダ文字列と `RMSE` ラベルは literal 比較で固定する。
-- 既存実装の出力CSVが後から手に入った場合に照合する任意テストを用意し、既定では skip する。
 
-**乱数消費テストの実装方法**：グローバルの `numpy.random.mtrand._rand` を**呼び出しを記録するプロキシ**で包み、(a) 呼ばれたメソッド名と引数の列が期待列（初期化の `rand(N)` 1回＋選択ごとの `rand()` 1回）と完全一致すること、(b) `randint`/`shuffle`/`choice`/`normal` 等が1度も呼ばれないこと、を検査する。消費した乱数の個数だけでは `rand(100)` と `rand()`×100 を区別できないため、呼び出しの形まで固定する。
+**乱数消費テストの実装方法**　`numpy.random.mtrand._rand` と、`numpy.random` に既に束縛された公開メソッドの両方を記録する。メソッド名、引数、順序の完全一致を検査し、`randint` や `shuffle` などの余分な呼び出しを検出できることも確かめる。
 
 ### 4.3 不変条件を壊しにくくする構造的な歯止め
 
@@ -267,8 +266,7 @@ docker/{Dockerfile,compose.yaml}
 
 段階8の途中で、**`--resume` が `dock` にしかなく `al` に無い**ことが分かった
 （§7.1 が設計を書いていて §7 の検証項目にも挙げていたのに、実装が無かった）。
-設計のとおり実装し、再開した実行の出力が中断しなかった実行と**バイト単位で
-一致する**ことを、偽の部品と実物の Vina・実物の Tuner の両方で確かめた。
+偽の部品では再開後も出力がバイト単位で一致する。実物の Tuner の予測値には揺れがある（§7.1）。
 
 | 段階 | 内容 | 受け入れ条件 |
 |---|---|---|
@@ -280,7 +278,7 @@ docker/{Dockerfile,compose.yaml}
 | **5** | 複数GPU並列 | **1枚と2枚**で完走（10章の制約）。動的キュー方式、GPUごとに独立したバッチ調整、ワーカごとに分離した作業ディレクトリ。中断（SIGINT/SIGTERM）で全ワーカが落ち、`nvidia-smi` に残留プロセスが無いことを測定前後で確認。`--gpus 0,1` / `all` / `1` が効く |
 | **6** | テンプレートドッキング | `--template-sdf` で動く。参照SDFの検証（1分子か、3次元座標を持つか、ボックス内か）が実行前に効く。MCS で共通骨格が閾値未満の化合物を理由つき失敗にして投げない。`--min-core-atoms` の既定値を実測で決めて記録。`--engine vina` と併用したら終了コード2 |
 | **7** | **能動学習＋回帰テスト** | §4.2 の3テストすべてが通る。CLI 引数名が 3.2 と一致。出力6種のファイル名・列構成・ヘッダ文字列・RMSE ラベルが固定される。偽のエンジンで数サイクル、実エンジン（vina）で小規模1〜2サイクルが完走 |
-| **8** | Docker（cpu/gpu）＋CI＋ドキュメント | `docker build --target cpu/gpu` が通り、`ENTRYPOINT ["ankyra"]`・`/work`・非rootユーザ・UID/GID ビルド引数・`HEALTHCHECK ankyra doctor`・OCI ラベルが入る。版は全て固定（ベースイメージは digest、Vina は SHA256 検証、unidock2 はパッケージ版＋sha256、Python は `uv sync --frozen`）。GitHub Actions で CPU テストと cpu イメージビルドが回り、GHCR に `latest`/版/コミットSHA の3種タグで publish。README に1行で動く例と GPU テスト手順 |
+| **8** | Docker（cpu/gpu）＋CI＋ドキュメント | `docker build --target cpu/gpu` が通り、`ENTRYPOINT ["ankyra"]`・`/work`・非rootユーザ・UID/GID ビルド引数・`HEALTHCHECK ankyra doctor`・OCI ラベルが入る。版は全て固定（ベースイメージは digest、Vina は SHA256 検証、unidock2 はパッケージ版＋sha256、Python は `uv sync --frozen`）。GitHub Actions で CPU テストと cpu イメージビルドが回り、GHCR に `main` の push で移動タグ、版と一致する `v*` タグの push で版タグ、両方でコミット SHA を公開。README に1行で動く例と GPU テスト手順 |
 
 **段階0で停止して相談する条件**：unidock2 が Blackwell で動かない場合。**段階の途中で3章の不変条件に触れたくなった場合は、実装せずに停止して相談する。**
 
@@ -291,7 +289,7 @@ docker/{Dockerfile,compose.yaml}
 | リスク | 対処 |
 |---|---|
 | ~~unidock2 が Blackwell (sm_120) で動かない~~ → **【段階0で解消】** | 1STP＋ビオチン1件で確認し、`unidock2 0.6.3 cuda13_py310_2` が Blackwell で正常動作した（終了コード0、最良 -7.664 kcal/mol、682.7 ms、残留GPUプロセス無し）。`docs/engines.md` §2.9 |
-| **unidock2 の conda チャンネルが平文 HTTP のみ** | パッケージのファイル名と **sha256 を repodata から取って固定**し、取得後に検証する。Dockerfile にその値を書く。HTTPS が使えないという事実を `docs/engines.md` に明記<br>**【段階8で確定】**固定したのは3パッケージ（`unidock2` / `ambertools_stable` / `msys_viparr_lpsolve55`）。199 パッケージを解決して数えたところ、平文で来るのはこの3つだけで残り196は conda-forge（HTTPS）だった。**検証した手元のファイルから導入する方法は使えない**（依存を解決せず26パッケージしか入らない）。**導入後の `ud2` の sha256 照合も使えない**（conda が埋め込み prefix を書き換えるので必ず不一致。実際にビルドが落ちた）。詳細は `docs/engines.md` §2.1.1・§2.1.2 |
+| **unidock2 の conda チャンネルが平文 HTTP のみ** | 3書庫の版・ビルドと SHA256 を固定する。検証済みの書庫からローカルチャンネルを作り、依存の解決にはそこから作った索引と HTTPS の conda-forge を使う。`docs/engines.md` §2.1 |
 | GitHub の Vina アセットに digest が無い | 段階0で自前計算した SHA256 を Dockerfile に固定し、取得時に検証 |
 | `compute_center` 既定 True が指定した中心を上書きする | YAML に全項目明示（判断7）。段階4/6でボックス中心が守られることを実測で確認 |
 | Tuner が `numpy.random` のグローバル状態を引く可能性 | 乱数消費テストは偽のモデル・偽のドッキングで回す（これが正）。実モデル経路では loop 自身の消費が2箇所であることをプロキシで担保する |
@@ -342,10 +340,10 @@ docker run --rm --gpus '"device=0,1"' -v "$PWD:/work" ankyra:gpu doctor --json
 
 ### 7.1 再開（`--resume`）の設計と、再現性についての正直な記述
 
-- 状態ファイルは**1サイクルの手順10が終わった後**に書く（3.3.7 の10段の外側）。内容は サイクル番号・計算済み化合物・未計算化合物・chart の累積行・初期リスト件数・失敗一覧・シード・乱数状態・解決後設定のハッシュ。
+- 新規実行では前の進捗を初期化する。`al_state.json` は初回の選択前（サイクル0）と各サイクルの手順10の後に書く。サイクル番号、計算済み・未計算の化合物、chart の累積行、初期・再開リスト件数、失敗一覧、乱数状態、入力を照合するための情報、解決後設定を保存する。未定義の数値は `null` にする。
 - `FP` は保存しない（SMILES から再計算する。100万件×2048ビットで 8GB になるため）。形式は **JSON + 小さな npz。`pickle` は使わない**（パッケージ名やフィールドを変えると古い状態ファイルが読めなくなるため）。<br>**【段階8で訂正】npz は使わず JSON だけにした。** 保存するのは乱数状態（32ビット整数 624 個）と化合物の表だけで、どちらも整数と文字列として正確に書ける。配列を別形式で持つ理由が無い。
 - 設定ハッシュが違えば再開を**拒否**し、どの項目が変わったかを出す。<br>**【段階8で訂正】ハッシュではなく設定そのものを保存して突き合わせる。** ハッシュでは「どの項目が変わったか」を出せない（それが同じ行の要求である）。保存した値と今回の値を項目ごとに比べて `sample_num: 2 → 3` の形で出す。比較するのは `al/checkpoint.py` の `RESUME_CRITICAL_KEYS` に挙げた項目で、`--max-iter` と `--resultpath` は**含めない**（回す回数を増やして続けるのが再開の用途だから）。
-- 状態ファイルが無い場合も再開を**拒否**する（`chart_*.csv` を読み返して累積行を復元すると浮動小数が文字列経由で劣化するため）。
+- `al --resume` で状態ファイルがなければ `resume_state_missing`、旧形式・設定不一致は `resume_config_mismatch` として終了コード2を返す。
 - サイクル *k* の途中で落ちた場合、状態ファイルは *k-1* のままなので**サイクル *k* を丸ごとやり直す**。ドッキングは化合物1件ごとのキャッシュから返すので再計算しないが、**学習はやり直す**。落ちた側の中途ファイルは捨てるので出力一式の整合は保たれる。<br>**【段階8で確定】当初の記述が正しかった。** 「実モデル経路では Tuner が別のハイパーパラメータを選ぶ可能性があるためサイクル *k* の出力は一致するとは限らない」——段階1でこれを「`optuna_seed` を固定するので一致する」と書き換えたが、**実測でそれが誤りだと分かった**（同じ入力・同じ乱数状態で Tuner が別の `feature_fraction` を選ぶ。20回中5回、最大 0.073 kcal/mol。`docs/model.md` §3.8）。段階8で一度「7ファイルすべてバイト単位で一致した」と確認したのは**たまたま一致した回**を見ていた（10回中5回はずれる）。偽の部品で回した場合は状態の持ち回しが正しいので一致する（`tests/test_al_resume.py`）。
 - **【段階8で再訂正】§3.1 の「再現する」は誤りだった。** 下の【段階1で訂正】は取り消す。実測により、**Optuna の LightGBM Tuner は `optuna_seed` を固定しても決定的でない**（同じ入力・同じ乱数状態で20回中5回、最大 0.073 kcal/mol の差。`docs/model.md` §3.8）。「3.3.6 の経路がグローバル乱数を消費しない」ことは正しいが、そこから決定性を結論したのが誤り。再現するのはドッキングのスコアまでで、`Predict`・`Confidence`・それに基づく選択は再現しない。Tuner に渡す引数を増やせば直る可能性はあるが、それはチューニング方式の変更なので行わない。
 - **【段階1で訂正、段階8で取り消し】再開した実行は乱数列を再生する。** 当初は「Optuna/LightGBM が引く回数が中断前と同じである保証がない」と書いていたが、実測で 3.3.6 の学習経路がグローバル乱数を一切消費しないことが判明した。`numpy.random.set_state()` で状態を戻し、判断12 で `optuna_seed` を固定するので、**同じ版・同じ入力なら再開後の選択と数値は中断しなかった場合と一致する。** 再現しなくなるのは依存ライブラリの版を上げたときだけで、それを `docs/cli.md` §3 に明記する。
