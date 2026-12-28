@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -517,7 +517,9 @@ class MultiGpuUniDock2Engine:
         self.used_initial_batch = None
         self.used_gpus.clear()
         self.initial_batches.clear()
-        if not request.compounds or (request.stop_requested and request.stop_requested()):
+        if not request.compounds and request.remaining_compounds is None:
+            return []
+        if request.stop_requested and request.stop_requested():
             return []
         binary = unidock2_binary()
         gpus = list(self.gpus) if self.gpus else resolve_gpus(None)
@@ -568,8 +570,18 @@ class MultiGpuUniDock2Engine:
                 cancelled=cancelled,
             )
 
+        ids = [cid for cid, _ in request.compounds]
+
+        def remaining() -> Iterator[tuple[str, Path, int | None]]:
+            if request.remaining_compounds is not None:
+                for item in request.remaining_compounds:
+                    # GPU 別・大きさ別に振り分ける前に、元の順序を記録する。
+                    ids.append(item[0])
+                    yield item
+
         outcomes = run_batches(
             request.compounds,
+            remaining_compounds=remaining() if request.remaining_compounds is not None else None,
             dock=run,
             workdir=request.workdir,
             gpus=gpus,
@@ -584,7 +596,6 @@ class MultiGpuUniDock2Engine:
         self.used_gpus = list(self.initial_batches)
         self.used_initial_batch = next(iter(self.initial_batches.values()), None)
         # 失敗率で途中停止した場合、未投入の化合物を欠落した失敗結果で埋めない。
-        ids = [cid for cid, _ in request.compounds]
         if request.stop_requested is not None and request.stop_requested():
             completed = {o.compound_id for o in outcomes}
             ids = [cid for cid in ids if cid in completed]

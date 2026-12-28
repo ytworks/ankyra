@@ -542,6 +542,7 @@ def run_batches(
     tuner: BatchTuner | None = None,
     tuner_factory: Callable[[int, str], BatchTuner] | None = None,
     heavy_atoms_by_id: Mapping[str, int] | None = None,
+    remaining_compounds: Iterator[tuple[str, Path, int | None]] | None = None,
     on_progress: Callable[[DockOutcome], None] | None = None,
     stop_requested: Callable[[], bool] | None = None,
     cancelled: threading.Event | None = None,
@@ -552,28 +553,51 @@ def run_batches(
     分配・投入件数の調整・進捗の記録は親に集約し、ワーカには外部計算だけを任せる。
     失敗率超過では新しい投入を止め、シグナルや例外では実行中の子孫も止める。
     """
-    if not compounds:
+    if not compounds and remaining_compounds is None:
         return []
     if not gpus:
         raise EnvironmentNotReady(
             ErrorCode.NO_GPU, "使える GPU が無い", "ankyra doctor --json で確認すること"
         )
 
-    sizes = heavy_atoms_by_id or {}
     pending: dict[str, deque[tuple[str, Path]]] = {}
-    for item in compounds:
-        bucket = size_bucket(sizes.get(item[0]))
+
+    def enqueue(item: tuple[str, Path], size: int | None) -> None:
+        bucket = size_bucket(size)
         if bucket not in pending:
             pending[bucket] = deque()
         pending[bucket].append(item)
+
+    sizes = heavy_atoms_by_id or {}
+    for item in compounds:
+        enqueue(item, sizes.get(item[0]))
     devices = list(dict.fromkeys(gpus))
     dirs = {gpu: workdir / f"gpu{gpu}_slot{slot}" for slot, gpu in enumerate(devices)}
     tuners: dict[tuple[int, str], BatchTuner] = {}
     retries: dict[int, deque[_Batch]] = {gpu: deque() for gpu in devices}
     results: list[DockOutcome] = []
 
+    def stopped() -> bool:
+        return stop_requested is not None and stop_requested()
+
+    def refill(target: int) -> None:
+        # 異なる区分ばかりが続いても、1バッチ分を超えて先読みしない。
+        if remaining_compounds is None:
+            return
+        for _ in range(target - sum(map(len, pending.values()))):
+            check_interrupt()
+            if not initial:
+                collect_ready()
+            if stopped():
+                break
+            item = next(remaining_compounds, None)
+            if item is None or stopped():
+                break
+            cid, path, size = item
+            enqueue((cid, path), size)
+
     def take_batch(gpu: int) -> _Batch | None:
-        if stop_requested is not None and stop_requested():
+        if stopped():
             return None
         if retries[gpu]:
             retry = retries[gpu].popleft()
@@ -583,12 +607,14 @@ def run_batches(
                 retries[gpu].appendleft(replace(retry, compounds=retry.compounds[take:]))
                 retry = replace(retry, compounds=retry.compounds[:take])
             return retry
-        if not pending:
+        # 先頭の1件で区分を決めてから、その GPU・区分の最新の件数を使う。
+        refill(1)
+        if not pending or stopped():
             return None
 
         bucket = next(iter(pending))
-        key = (gpu, bucket)
-        if key not in tuners:
+        active = tuners.get((gpu, bucket))
+        if active is None:
             if tuner_factory is not None:
                 active = tuner_factory(gpu, bucket)
             elif tuner is not None:
@@ -597,7 +623,6 @@ def run_batches(
                 active = BatchTuner(bucket=bucket)
             if batch_size is not None:
                 active.apply_batch_size(batch_size)
-            tuners[key] = active
             log.info(
                 "GPU %d の %s は初期 %d 件、上限 %d 件で調整する",
                 gpu,
@@ -606,20 +631,25 @@ def run_batches(
                 active.limit,
                 extra={"gpu": gpu, "batch_size": active.suggest(), "tuning_key": active.key},
             )
-        active = tuners[key]
+        target = active.suggest()
+        refill(target)
+        if stopped():
+            return None
         queue = pending[bucket]
-        batch = [queue.popleft() for _ in range(min(active.suggest(), len(queue)))]
+        batch = [queue.popleft() for _ in range(min(target, len(queue)))]
         if not queue:
             del pending[bucket]
-        if initial_batches is not None:
-            initial_batches.setdefault(gpu, len(batch))
+        elif remaining_compounds is not None:
+            # 先読み済みの別の区分を待たせ続けない。
+            pending[bucket] = pending.pop(bucket)
         return _Batch(gpu, batch, active)
 
     def finish(job: _Batch, outcomes: list[DockOutcome]) -> None:
         parts = job.split(outcomes)
         if parts:
             # 前半がさらに分割された場合も、確定した結果をすぐ履歴に残す。
-            retries[job.gpu].extendleft(reversed(parts))
+            if not stopped():
+                retries[job.gpu].extendleft(reversed(parts))
             return
         kept = _relocate_poses(
             outcomes,
@@ -634,25 +664,39 @@ def run_batches(
 
     inflight: dict[Future[list[DockOutcome]], _Batch] = {}
     free = list(devices)
+    initial = True
+
+    def collect_ready() -> None:
+        for task in tuple(inflight):
+            if task.done():
+                finished = inflight.pop(task)
+                finish(finished, task.result())
+                free.append(finished.gpu)
+
     with _watch_interrupts() as check_interrupt:
         pool = ThreadPoolExecutor(max_workers=len(devices), thread_name_prefix="ankyra-gpu")
         try:
             while free or inflight:
-                for gpu in free:
+                available, free = free, []
+                for gpu in available:
                     check_interrupt()
                     job = take_batch(gpu)
-                    if job is not None:
+                    if not initial:
+                        collect_ready()
+                    check_interrupt()
+                    if job is not None and not stopped():
                         task = pool.submit(dock, job.compounds, dirs[gpu], gpu)
                         inflight[task] = job
-                free.clear()
-                if not inflight:
-                    break
-                ready, _ = wait(inflight, timeout=0.2, return_when=FIRST_COMPLETED)
+                        # 先読み中に止まった区分を実績や学習値に含めない。
+                        tuners[gpu, job.tuner.bucket] = job.tuner
+                        if initial_batches is not None:
+                            initial_batches.setdefault(gpu, len(job.compounds))
+                initial = False
+                if free or not inflight:
+                    continue
+                wait(inflight, timeout=0.2, return_when=FIRST_COMPLETED)
                 check_interrupt()
-                for task in ready:
-                    finished = inflight.pop(task)
-                    finish(finished, task.result())
-                    free.append(finished.gpu)
+                collect_ready()
         except BaseException:
             # executor がスレッドの終了を待つ前に、外部プロセスを止める。
             if cancelled is not None:

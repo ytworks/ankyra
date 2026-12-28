@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import multiprocessing
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sized
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from pathlib import Path
 from typing import Any, TypeVar
@@ -101,7 +101,7 @@ def default_workers() -> int:
 
 def map_unordered(
     function: Callable[..., ResultT],
-    tasks: Sequence[tuple[Any, ...]],
+    tasks: Iterable[tuple[Any, ...]],
     *,
     workers: int | None = None,
     on_result: Callable[[ResultT], None] | None = None,
@@ -120,46 +120,56 @@ def map_unordered(
     履歴へ書き出すために使う（終了直前に中断しても、それまでの完了分が
     次回の ``--resume`` で再計算されないようにする）。
     """
-    if not tasks:
-        return []
+    count = max(1, workers if workers is not None else default_workers())
+    if isinstance(tasks, Sized):
+        count = min(count, len(tasks))
+    remaining = iter(tasks)
+    results: list[ResultT] = []
 
-    count = workers if workers is not None else default_workers()
-    count = max(1, min(count, len(tasks)))
+    def stopped() -> bool:
+        return stop_requested is not None and stop_requested()
 
-    def record(value: ResultT) -> ResultT:
+    def record(value: ResultT) -> None:
         if on_result is not None:
             on_result(value)
-        return value
+        results.append(value)
 
-    results: list[ResultT] = []
+    if not count or stopped():
+        return []
     if count == 1:
-        # 1件ずつなら、プロセスを起こす費用のほうが高い
-        for task in tasks:
-            if stop_requested is not None and stop_requested():
+        # for の次の反復で、停止済みなのに前処理をもう1件進めないようにする。
+        while not stopped():
+            task = next(remaining, None)
+            if task is None or stopped():
                 break
-            results.append(record(_call(function, task)))
+            record(_call(function, task))
         return results
 
-    log.debug(
-        "プロセス並列で %d 件を %d ワーカで処理する",
-        len(tasks),
-        count,
-        extra={"n_tasks": len(tasks), "workers": count},
-    )
+    log.debug("プロセス並列で最大 %d ワーカを使う", count, extra={"workers": count})
     with ProcessPoolExecutor(max_workers=count, mp_context=safe_context()) as executor:
         pending: set[Future[ResultT]] = set()
-        remaining = iter(tasks)
+        initial = True
         while True:
-            while len(pending) < count and not (stop_requested and stop_requested()):
-                next_task = next(remaining, None)
-                if next_task is None:
+            while len(pending) < count and not stopped():
+                task = next(remaining, None)
+                if task is None:
                     break
-                pending.add(executor.submit(_call, function, next_task))
+                # 初回の各ワーカへの割当後は、前処理中に終わった分も
+                # 新しい投入より先に記録する。前処理自身の失敗でも停止しうる。
+                if not initial:
+                    for future in tuple(pending):
+                        if future.done():
+                            pending.remove(future)
+                            record(future.result())
+                if stopped():
+                    break
+                pending.add(executor.submit(_call, function, task))
             if not pending:
                 break
+            initial = False
             done, pending = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:
-                results.append(record(future.result()))
+                record(future.result())
     return results
 
 

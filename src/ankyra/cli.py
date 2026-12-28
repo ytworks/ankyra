@@ -80,6 +80,25 @@ def _common_options() -> _Parser:
     return parent
 
 
+def _add_failure_arguments(parser: argparse.ArgumentParser) -> None:
+    from ankyra.prep.commands import DEFAULT_FAILURE_RATE_MIN_SAMPLES
+
+    parser.add_argument(
+        "--max-failure-rate",
+        "--max_failure_rate",
+        type=float,
+        default=None,
+        help="失敗割合がこの値を超えたら新規投入を止める（既定 1.0、0 は最初の失敗で停止）",
+    )
+    parser.add_argument(
+        "--failure-rate-min-samples",
+        "--failure_rate_min_samples",
+        type=int,
+        default=DEFAULT_FAILURE_RATE_MIN_SAMPLES,
+        help=f"今回の確定件数がこの値に達したら失敗率を判定する（1以上、既定 {DEFAULT_FAILURE_RATE_MIN_SAMPLES}）",
+    )
+
+
 def _add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     """dock と al で同じオプションを登録する。"""
     parser.add_argument(
@@ -310,14 +329,7 @@ def build_parser() -> argparse.ArgumentParser:
     prep_ligands.add_argument(
         "--outdir", dest="outdir", metavar="DIR", default=None, help="出力先（既定: ./prepared）"
     )
-    prep_ligands.add_argument(
-        "--max-failure-rate",
-        "--max_failure_rate",
-        dest="max_failure_rate",
-        type=float,
-        default=None,
-        help="この割合を超えて失敗したら上限超過として記録する（既定 1.0）",
-    )
+    _add_failure_arguments(prep_ligands)
     prep_ligands.add_argument(
         "--dry-run",
         "--dry_run",
@@ -387,14 +399,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="ポーズファイルを保存する",
     )
-    dock.add_argument(
-        "--max-failure-rate",
-        "--max_failure_rate",
-        dest="max_failure_rate",
-        type=float,
-        default=None,
-        help="失敗割合がこの値を超えた時点で新規投入を止める（既定 1.0）",
-    )
+    _add_failure_arguments(dock)
     dock.add_argument(
         "--resume",
         dest="resume",
@@ -571,6 +576,7 @@ def _handle_dock(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
         seed=args.seed,
         dump_poses=bool(args.dump_poses),
         max_failure_rate=(args.max_failure_rate if args.max_failure_rate is not None else 1.0),
+        failure_rate_min_samples=args.failure_rate_min_samples,
         resume=bool(args.resume),
         dry_run=bool(args.dry_run),
     )
@@ -613,6 +619,7 @@ def _handle_prep_ligands(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
         idcol=args.idcol,
         seed=args.seed,
         max_failure_rate=(args.max_failure_rate if args.max_failure_rate is not None else 1.0),
+        failure_rate_min_samples=args.failure_rate_min_samples,
         dry_run=bool(args.dry_run),
     )
     _write_result(result, args, stdout)
