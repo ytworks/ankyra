@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from ankyra import cli, doctor
+from ankyra.engines.vina import parse_vina_output
 from ankyra.logging_setup import get_logger
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -42,6 +43,13 @@ def test_config_log_and_types(tmp_path: Path, capsys: pytest.CaptureFixture[str]
         for key, value in (("idcol", True), ("pdb", 123)):
             config.write_text(json.dumps({**settings, key: value}))
             assert run(command, "--dry-run", "--config", str(config))[0] == 2
+
+
+def test_vina_result_labels_belong_to_current_model() -> None:
+    poses = parse_vina_output(
+        "MODEL 1\nREMARK VINA RESULT: -1.25e+1 +0 0.0\nREMARK INTRA: +1e-5\nENDMDL\nMODEL 2\nREMARK INTRA: -5\n"
+    )
+    assert len(poses) == 1 and poses[0].affinity == -12.5 and poses[0].intra == 1e-5
 
 
 def test_doctor_mask_and_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

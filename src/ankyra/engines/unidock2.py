@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -33,6 +34,8 @@ from ankyra.engines.base import DockOutcome, DockRequest, PoseScore, order_by_in
 from ankyra.errors import AnkyraError, EnvironmentNotReady, ErrorCode
 from ankyra.io.atomic import atomic_write
 from ankyra.logging_setup import get_logger
+from ankyra.parallel.gpu import BATCH_TUNING_FILENAME, DEFAULT_MAX_BATCH, DEFAULT_VRAM_FRACTION
+from ankyra.parallel.gpu_process import run_gpu_command
 
 log = get_logger("engines.unidock2")
 
@@ -338,6 +341,7 @@ def dock_batch(
     seed: int | None,
     keep_poses: bool,
     binary: str | None = None,
+    cancelled: threading.Event | None = None,
 ) -> list[DockOutcome]:
     """1バッチ（まとめて渡す化合物の組）をドッキングする。
 
@@ -354,6 +358,7 @@ def dock_batch(
     batch_file = workdir / "ligand_batch.txt"
     output_sdf = workdir / "unidock2_pose.sdf"
     config_path = workdir / "config.yaml"
+    output_sdf.unlink(missing_ok=True)
 
     write_ligand_batch(batch_file, [path for _, path in compounds])
     config = build_config(
@@ -364,34 +369,29 @@ def dock_batch(
         output_sdf=output_sdf,
         temp_dir=temp_dir,
         settings=settings,
-        gpu_device_id=gpu_device_id,
+        # CUDA_VISIBLE_DEVICES で物理 GPU を1枚に絞るので、内部の番号は常に 0。
+        gpu_device_id=0,
         seed=seed,
         # **このバッチに実際に渡す化合物の順**を伝える。原子対応の位置がずれないように
         compound_ids=[compound_id for compound_id, _ in compounds],
     )
     write_config(config_path, config)
 
-    # CUDA_VISIBLE_DEVICES でそのワーカが見る GPU を1枚に絞り、
-    # あわせて gpu_device_id も指定する（PLAN.md 7.2）。
     environment = dict(os.environ)
     environment["CUDA_VISIBLE_DEVICES"] = str(gpu_device_id)
-    # 絞った後は見える GPU が1枚だけなので、設定側の番号は 0 にする
-    config["Hardware"]["gpu_device_id"] = 0
-    write_config(config_path, config)
-
     started = time.monotonic()
     try:
-        completed = subprocess.run(
-            [resolved, "docking", "-cf", str(config_path)],
-            capture_output=True,
-            text=True,
+        completed = run_gpu_command(
+            [resolved, "docking", "-cf", str(config_path.resolve())],
             timeout=settings.timeout_s,
-            check=False,
-            cwd=str(workdir),
+            cwd=workdir,
             env=environment,
+            cancelled=cancelled,
         )
     except subprocess.TimeoutExpired:
         return _all_failed(compounds, f"unidock2 が {settings.timeout_s:.0f} 秒を超えた", started)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
     elapsed = time.monotonic() - started
     output = (completed.stdout + completed.stderr).strip()
 
@@ -430,8 +430,6 @@ def dock_batch(
 
     if not keep_poses:
         output_sdf.unlink(missing_ok=True)
-    # 中間ディレクトリは成功しても消えないので、自分で掃除する
-    shutil.rmtree(temp_dir, ignore_errors=True)
     return outcomes
 
 
@@ -466,13 +464,17 @@ class MultiGpuUniDock2Engine:
     gpus: list[int] = field(default_factory=list)
     #: 1回の呼び出しに渡す化合物の件数。``None`` なら自動調整。
     batch_size: int | None = None
-    max_batch_size: int = 2048
+    max_batch_size: int = DEFAULT_MAX_BATCH
+    vram_fraction: float = DEFAULT_VRAM_FRACTION
+    cache_dir: str | Path | None = None
+    use_cache: bool = True
     name: str = "unidock2"
     #: 実際に使った GPU の番号。``dock()`` が記録する。`--gpus` の解釈結果を
     #: 出力の JSON に載せるために持つ（`all` や件数指定を解決した後の値）。
     used_gpus: list[int] = field(default_factory=list)
     #: 実際に投げた初期の投入件数。自動調整の学習結果が入る。
     used_initial_batch: int | None = None
+    initial_batches: dict[int, int] = field(default_factory=dict, init=False)
 
     def describe(self) -> dict[str, Any]:
         """解決後の設定。``--json`` の出力に載せる。
@@ -489,7 +491,9 @@ class MultiGpuUniDock2Engine:
             "gpus": list(self.used_gpus),
             "batch_size": self.batch_size,
             "initial_batch_size": self.used_initial_batch,
+            "initial_batch_sizes": {str(gpu): size for gpu, size in self.initial_batches.items()},
             "max_batch_size": self.max_batch_size,
+            "vram_fraction": self.vram_fraction,
         }
 
     def dock(
@@ -504,36 +508,51 @@ class MultiGpuUniDock2Engine:
         （Uni-Dock2 の呼び出し単位がバッチなので、それより細かくはできない）。
         """
         from ankyra.parallel.gpu import (
-            DEFAULT_INITIAL_BATCH,
             BatchTuner,
             discover_gpus,
             resolve_gpus,
             run_batches,
-            size_bucket,
+            visible_device_mask,
         )
 
+        self.used_initial_batch = None
+        self.used_gpus.clear()
+        self.initial_batches.clear()
+        if not request.compounds or (request.stop_requested and request.stop_requested()):
+            return []
         binary = unidock2_binary()
         gpus = list(self.gpus) if self.gpus else resolve_gpus(None)
         found = {gpu.index: gpu for gpu in discover_gpus()}
-        first = found.get(gpus[0])
-        tuner = BatchTuner(
-            gpu_name=first.name if first else "unknown",
-            gpu_memory_mib=first.memory_total_mib if first else 0,
-            search_mode=self.settings.search_mode,
-            bucket=size_bucket(None),
-            engine_version=_engine_version(binary),
-            initial=self.batch_size or DEFAULT_INITIAL_BATCH,
-            max_batch_size=self.max_batch_size,
-        )
-        self.used_gpus = list(gpus)
-        self.used_initial_batch = tuner.suggest()
-        log.info(
-            "Uni-Dock2 で %d 件を GPU %s に投げる（初期の投入件数 %d）",
-            len(request.compounds),
-            gpus,
-            tuner.suggest(),
-            extra={"n_compounds": len(request.compounds), "gpus": gpus},
-        )
+        # Python から GPU 番号を直接渡した場合も、親のマスクを子で広げない。
+        if set(gpus).difference(found):
+            allowed = visible_device_mask()
+            if allowed is not None and set(gpus).difference(allowed):
+                raise EnvironmentNotReady(
+                    ErrorCode.NO_GPU,
+                    "許可されていない GPU が指定された",
+                    "CUDA_VISIBLE_DEVICES の範囲内で GPU を指定すること",
+                )
+        version = _engine_version(binary)
+        cancelled = threading.Event()
+
+        def new_tuner(gpu: int, bucket: str) -> BatchTuner:
+            info = found.get(gpu)
+            return BatchTuner(
+                gpu_name=info.name if info else "unknown",
+                gpu_memory_mib=info.memory_total_mib if info else 0,
+                gpu_free_mib=info.memory_free_mib if info else None,
+                search_mode=self.settings.search_mode,
+                bucket=bucket,
+                engine_version=version,
+                vram_fraction=self.vram_fraction,
+                max_batch_size=self.max_batch_size,
+                use_cache=self.use_cache and self.batch_size is None,
+                cache_path=(
+                    Path(self.cache_dir) / BATCH_TUNING_FILENAME
+                    if self.cache_dir is not None
+                    else None
+                ),
+            )
 
         def run(batch: list[tuple[str, Path]], workdir: Path, gpu: int) -> list[DockOutcome]:
             return dock_batch(
@@ -547,6 +566,7 @@ class MultiGpuUniDock2Engine:
                 seed=request.seed,
                 keep_poses=request.dump_poses,
                 binary=binary,
+                cancelled=cancelled,
             )
 
         outcomes = run_batches(
@@ -555,10 +575,21 @@ class MultiGpuUniDock2Engine:
             workdir=request.workdir,
             gpus=gpus,
             batch_size=self.batch_size,
-            tuner=tuner,
+            tuner_factory=new_tuner,
+            heavy_atoms_by_id=request.heavy_atoms_by_id,
             on_progress=on_progress,
+            stop_requested=request.stop_requested,
+            cancelled=cancelled,
+            initial_batches=self.initial_batches,
         )
-        return order_by_input([cid for cid, _ in request.compounds], outcomes)
+        self.used_gpus = list(self.initial_batches)
+        self.used_initial_batch = next(iter(self.initial_batches.values()), None)
+        # 失敗率で途中停止した場合、未投入の化合物を欠落した失敗結果で埋めない。
+        ids = [cid for cid, _ in request.compounds]
+        if request.stop_requested is not None and request.stop_requested():
+            completed = {o.compound_id for o in outcomes}
+            ids = [cid for cid in ids if cid in completed]
+        return order_by_input(ids, outcomes)
 
 
 def _engine_version(binary: str) -> str:

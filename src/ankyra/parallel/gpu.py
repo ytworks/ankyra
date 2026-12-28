@@ -5,9 +5,9 @@ Uni-Dock2 には**バッチ数を指定する引数が無い**（docs/engines.md
 
 方針:
 
-1. GPU のメモリ量を取得し、``--vram-fraction``（既定 0.9）を掛けた値を上限の目安にする。
-2. **控えめな件数から始め、実測して広げる。** 1バッチ終わるごとに所要時間を測り、
-   うまくいっていれば件数を増やす（1.5倍）。
+1. 総メモリ量 × --vram-fraction（既定 0.9）と空きメモリの小さい方を目安にする。
+2. **控えめな件数から始め、実測して広げる。** GPU と化合物の大きさごとに、
+   指定件数が成功すれば次の件数を増やす（1.5倍）。
 3. **メモリ不足が起きたら件数を半分にし、失敗したバッチを分割して再実行する。**
    1件まで割っても失敗する化合物は、理由つきで失敗として記録し、全体は止めない。
 4. **学習した件数をキャッシュする。** 次回以降はその値から始める。
@@ -21,14 +21,21 @@ Uni-Dock2 には**バッチ数を指定する引数が無い**（docs/engines.md
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import re
 import shutil
+import signal
 import subprocess
 import threading
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import FrameType
 from typing import Any, Final
 
 from ankyra.engines.base import DockOutcome
@@ -47,6 +54,10 @@ DEFAULT_MAX_BATCH: Final[int] = 2048
 #: GPU メモリのうち使ってよい割合の既定。
 DEFAULT_VRAM_FRACTION: Final[float] = 0.9
 
+# docs/engines.md §2.12 の機種（96 GiB 級）での既定件数を基準にする。
+# 消費量は受容体や化合物でも変わるため、メモリ確保の上限を保証する値ではない。
+_REFERENCE_VRAM_MIB: Final = 96 * 1024 * DEFAULT_VRAM_FRACTION
+
 #: 件数を増やすときの倍率（PLAN.md 7.2 の「例：1.5倍」）。
 GROWTH_FACTOR: Final[float] = 1.5
 
@@ -57,10 +68,8 @@ BATCH_TUNING_FILENAME: Final[str] = "batch_tuning.json"
 _OOM_MARKERS: Final[tuple[str, ...]] = (
     "out of memory",
     "outofmemory",
-    "cuda error",
     "cudaerrormemoryallocation",
     "bad_alloc",
-    "oom",
 )
 
 
@@ -71,6 +80,7 @@ class GpuInfo:
     index: int
     name: str
     memory_total_mib: int
+    memory_free_mib: int | None = None
 
 
 def visible_device_mask() -> list[int] | None:
@@ -84,8 +94,7 @@ def visible_device_mask() -> list[int] | None:
     物理 GPU 0番・1番に投げられていた。）
 
     空文字列は「1枚も使わせない」という意味なので、空の一覧を返す。
-    数字でない要素（GPU の UUID 指定）が混ざっている場合は番号に落とせないので、
-    制限なしとして扱わず **UUID 指定は番号で絞らない**（`None` を返す）。
+    UUID 指定も物理番号へ解決する。解決できなければ制限を広げずにエラーにする。
     """
     raw = os.environ.get("CUDA_VISIBLE_DEVICES")
     if raw is None:
@@ -98,9 +107,14 @@ def visible_device_mask() -> list[int] | None:
     uuids: list[str] = []
     for entry in entries:
         try:
-            indices.append(int(entry))
+            number = int(entry)
         except ValueError:
             uuids.append(entry)
+            continue
+        # CUDA は -1 で可視デバイス列を打ち切る。後続の番号も許可しない。
+        if number < 0:
+            break
+        indices.append(number)
     if uuids:
         # UUID 指定（`GPU-abcdef12`）。`nvidia-smi` に問い合わせて番号に直す。
         # **直せないものを「制限なし」として扱ってはいけない**（全GPUに広がる）。
@@ -175,7 +189,11 @@ def discover_gpus() -> list[GpuInfo]:
         return []
     try:
         completed = subprocess.run(
-            [smi, "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
+            [
+                smi,
+                "--query-gpu=index,name,memory.total,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
             capture_output=True,
             text=True,
             timeout=30,
@@ -191,8 +209,17 @@ def discover_gpus() -> list[GpuInfo]:
         if len(parts) < 3:
             continue
         try:
+            free = int(float(parts[3])) if len(parts) >= 4 else None
+        except ValueError:
+            free = None
+        try:
             gpus.append(
-                GpuInfo(index=int(parts[0]), name=parts[1], memory_total_mib=int(float(parts[2])))
+                GpuInfo(
+                    index=int(parts[0]),
+                    name=parts[1],
+                    memory_total_mib=int(float(parts[2])),
+                    memory_free_mib=free,
+                )
             )
         except ValueError:
             continue
@@ -212,97 +239,70 @@ def discover_gpus() -> list[GpuInfo]:
     return kept
 
 
-def resolve_gpus(spec: str | None = None) -> list[int]:
-    """``--gpus`` の指定を GPU 番号の一覧にする。
+def parse_gpu_spec(spec: str | None) -> list[int] | int | None:
+    """実機を調べず --gpus を解釈する。全枚数は None、枚数は整数、番号はリスト。
 
-    - ``all``（既定）: 見つかった全部
-    - ``0,1``: 番号を直接指定（末尾のカンマも許す。``0,`` で「0番だけ」）
-    - ``2``: 枚数の指定（先頭から2枚）
-    - ``0``: **番号 0 として扱う。** 「0枚」という指定は常に無意味なので、
-      裸の ``0`` は枚数ではありえない。``--gpus 0`` と書いた人は
-      ほぼ確実に「GPU 0番」の意味で書いている。
-
-    どう解釈したかは必ずログに出す。曖昧な指定を黙って決めない。
-
-    **枚数をハードコードしない。** 1枚でも8枚でも同じ経路を通る。
+    0 は番号、正の整数単体は枚数である。番号を1つだけ指定する場合は末尾に
+    カンマを付けられる。途中の空欄は許さない。
     """
-    available = discover_gpus()
-    if not available:
-        raise EnvironmentNotReady(
-            ErrorCode.NO_GPU,
-            "NVIDIA GPU を検出できない",
-            "Uni-Dock2 には GPU が必要。CPU だけで動かすなら --engine vina を使うこと",
-        )
-    indices = [gpu.index for gpu in available]
-
-    if spec is None or spec.strip().lower() in ("all", ""):
-        log.info("GPU %s を使う（all）", indices, extra={"gpus": indices})
-        return indices
-
+    if spec is None:
+        return None
     text = spec.strip()
-    if "," in text:
-        chosen: list[int] = []
-        for part in text.split(","):
-            if not part.strip():
-                continue  # 末尾のカンマ（`0,` で「0番だけ」）を許す
-            try:
-                value = int(part.strip())
-            except ValueError as exc:
-                raise UsageError(
-                    ErrorCode.INVALID_ARGUMENT,
-                    f"--gpus の指定が読めない: {spec!r}",
-                    "all、0,1 のような番号、または枚数の数値を指定すること",
-                ) from exc
-            if value not in indices:
-                raise UsageError(
-                    ErrorCode.INVALID_ARGUMENT,
-                    f"GPU {value} は見つからない（見つかったのは {indices}）",
-                    "`ankyra doctor --json` で見える GPU を確認すること",
-                )
-            chosen.append(value)
-        if not chosen:
-            raise UsageError(
-                ErrorCode.INVALID_ARGUMENT,
-                f"--gpus に GPU 番号が含まれていない: {spec!r}",
-                "all、0,1 のような番号、または枚数の数値を指定すること",
-            )
-        log.info("GPU %s を使う（番号の指定として読んだ）", chosen, extra={"gpus": chosen})
-        return chosen
-
+    if text.lower() == "all":
+        return None
+    parts = [part.strip() for part in text.removesuffix(",").split(",")]
     try:
-        count = int(text)
+        if not all(part.isdecimal() for part in parts):
+            raise ValueError
+        values = [int(part) for part in parts]
     except ValueError as exc:
         raise UsageError(
             ErrorCode.INVALID_ARGUMENT,
             f"--gpus の指定が読めない: {spec!r}",
             "all、0,1 のような番号、または枚数の数値を指定すること",
         ) from exc
-    if count == 0:
-        # 「0枚」は常に無意味なので、番号 0 の指定として読む
-        if 0 not in indices:
-            raise UsageError(
-                ErrorCode.INVALID_ARGUMENT,
-                f"GPU 0 は見つからない（見つかったのは {indices}）",
-                "`ankyra doctor --json` で見える GPU を確認すること",
-            )
-        log.info(
-            "GPU [0] を使う（0 は枚数ではありえないので番号として読んだ）", extra={"gpus": [0]}
-        )
-        return [0]
-    if count < 0:
+    if "," not in text and values[0] != 0:
+        return values[0]
+    if len(set(values)) != len(values):
         raise UsageError(
             ErrorCode.INVALID_ARGUMENT,
-            f"--gpus に負の数は指定できない（{count} が与えられた）",
-            "all、0,1 のような番号、または使う枚数を指定すること",
+            f"--gpus の番号が重複している: {spec!r}",
+            "GPU 番号は1枚につき1回だけ指定すること",
         )
-    chosen_by_count = indices[:count]
-    log.info(
-        "GPU %s を使う（%d 枚という指定として読んだ）",
-        chosen_by_count,
-        count,
-        extra={"gpus": chosen_by_count, "requested_count": count},
-    )
-    return chosen_by_count
+    return values
+
+
+def resolve_gpus(spec: str | None = None) -> list[int]:
+    """指定した GPU を親のマスクの範囲内で解決し、実際の番号をログに出す。"""
+    requested = parse_gpu_spec(spec)
+    indices = [gpu.index for gpu in discover_gpus()]
+    if not indices:
+        raise EnvironmentNotReady(
+            ErrorCode.NO_GPU,
+            "NVIDIA GPU を検出できない",
+            "Uni-Dock2 には GPU が必要。CPU だけで動かすなら --engine vina を使うこと",
+        )
+    if requested is None:
+        log.info("GPU %s を使う（all）", indices, extra={"gpus": indices})
+        return indices
+    if isinstance(requested, int):
+        chosen = indices[:requested]
+        log.info(
+            "GPU %s を使う（%d 枚という指定として読んだ）",
+            chosen,
+            requested,
+            extra={"gpus": chosen, "requested_count": requested},
+        )
+        return chosen
+    for value in requested:
+        if value not in indices:
+            raise UsageError(
+                ErrorCode.INVALID_ARGUMENT,
+                f"GPU {value} は見つからない（見つかったのは {indices}）",
+                "ankyra doctor --json で見える GPU を確認すること",
+            )
+    log.info("GPU %s を使う（番号の指定として読んだ）", requested, extra={"gpus": requested})
+    return requested
 
 
 def looks_like_oom(message: str | None) -> bool:
@@ -310,7 +310,7 @@ def looks_like_oom(message: str | None) -> bool:
     if not message:
         return False
     lowered = message.lower()
-    return any(marker in lowered for marker in _OOM_MARKERS)
+    return any(marker in lowered for marker in _OOM_MARKERS) or bool(re.search(r"\boom\b", lowered))
 
 
 def size_bucket(n_heavy_atoms: int | None) -> str:
@@ -346,23 +346,43 @@ class BatchTuner:
     max_batch_size: int = DEFAULT_MAX_BATCH
     vram_fraction: float = DEFAULT_VRAM_FRACTION
     cache_path: Path | None = None
-    #: 現在の件数。
-    current: int = field(default=0)
-    _records: dict[str, Any] = field(default_factory=dict, repr=False)
+    gpu_free_mib: int | None = None
+    use_cache: bool = True
+    current: int = field(init=False)
+    limit: int = field(init=False)
 
     def __post_init__(self) -> None:
-        if self.cache_path is None:
-            self.cache_path = cache_root() / BATCH_TUNING_FILENAME
-        self._records = self._load()
-        learned = self._records.get(self.key)
-        start = int(learned) if isinstance(learned, int) and learned > 0 else self.initial
-        self.current = max(1, min(start, self.max_batch_size))
-        if learned:
-            log.info(
-                "投入件数をキャッシュから %d 件で開始する",
-                self.current,
-                extra={"batch_size": self.current, "tuning_key": self.key},
+        if not 0 < self.vram_fraction <= 1 or self.max_batch_size < 1 or self.initial < 1:
+            raise UsageError(
+                ErrorCode.INVALID_ARGUMENT,
+                "GPU の投入件数または VRAM の割合が範囲外",
+                "件数は正の整数、--vram-fraction は 0 より大きく 1 以下にすること",
             )
+        if not self.use_cache:
+            self.cache_path = None
+        elif self.cache_path is None:
+            self.cache_path = cache_root() / BATCH_TUNING_FILENAME
+
+        # 初回の件数と拡大できる範囲を、利用できるメモリ量に比例させる。
+        # 容量が不明なら従来の初期値を使い、以降は成功・OOM の実績で調整する。
+        scale = 1.0
+        if self.gpu_memory_mib > 0:
+            budget = self.gpu_memory_mib * self.vram_fraction
+            if self.gpu_free_mib is not None:
+                budget = min(budget, max(0, self.gpu_free_mib))
+            scale = budget / _REFERENCE_VRAM_MIB
+        self.limit = max(1, min(self.max_batch_size, round(DEFAULT_MAX_BATCH * scale)))
+        start = round(self.initial * min(1.0, scale))
+        learned = self._load().get(self.key)
+        if isinstance(learned, int) and not isinstance(learned, bool) and learned > 0:
+            start = learned
+        self.current = max(1, min(start, self.limit))
+
+    def apply_batch_size(self, count: int) -> None:
+        """明示した件数を初期値かつ上限にする。自動調整の履歴に混ぜない。"""
+        self.limit = max(1, min(count, self.limit))
+        self.current = self.limit
+        self.cache_path = None
 
     @property
     def key(self) -> str:
@@ -379,20 +399,20 @@ class BatchTuner:
 
     def suggest(self) -> int:
         """次に投入する件数。"""
-        return max(1, min(self.current, self.max_batch_size))
+        return max(1, min(self.current, self.limit))
 
     def grow(self) -> int:
         """うまくいったので件数を増やす。"""
         before = self.current
-        self.current = max(1, min(int(self.current * GROWTH_FACTOR), self.max_batch_size))
+        self.current = min(self.limit, max(before + 1, int(before * GROWTH_FACTOR)))
         if self.current != before:
             log.debug("投入件数を %d から %d に増やす", before, self.current)
         return self.current
 
-    def shrink(self) -> int:
+    def shrink(self, attempted: int | None = None) -> int:
         """メモリ不足だったので件数を半分にする。"""
         before = self.current
-        self.current = max(1, self.current // 2)
+        self.current = max(1, min(before, attempted or before) // 2)
         log.warning(
             "メモリ不足とみて投入件数を %d から %d に減らす",
             before,
@@ -410,15 +430,21 @@ class BatchTuner:
         """
         if self.cache_path is None:
             return
-        self._records[self.key] = self.current
         from ankyra.io.atomic import atomic_write
 
         try:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            with atomic_write(self.cache_path) as handle:
-                handle.write(
-                    json.dumps(self._records, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
-                )
+            # atomic_write は置換で inode が変わるため、隣の固定ファイルをロックする。
+            # 別のプロセスがこの間に追加した他の GPU・区分の学習値も残す。
+            lock = self.cache_path.with_name(self.cache_path.name + ".lock")
+            with lock.open("a") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                records = self._load()
+                records[self.key] = self.current
+                with atomic_write(self.cache_path) as output:
+                    output.write(
+                        json.dumps(records, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+                    )
         except OSError as error:
             log.warning(
                 "投入件数のキャッシュを書けないので記録しない: %s（%s）",
@@ -432,7 +458,7 @@ class BatchTuner:
             return {}
         try:
             loaded = json.loads(self.cache_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeError, json.JSONDecodeError):
             log.debug("投入件数のキャッシュが読めないので無視する: %s", self.cache_path)
             return {}
         return loaded if isinstance(loaded, dict) else {}
@@ -440,6 +466,70 @@ class BatchTuner:
 
 #: バッチを1つ処理する関数。``(化合物の組, 作業ディレクトリ, GPU番号)`` を受ける。
 BatchRunner = Callable[[list[tuple[str, Path]], Path, int], list[DockOutcome]]
+
+
+@contextmanager
+def _watch_interrupts() -> Iterator[Callable[[], None]]:
+    """シグナルをメインスレッドの待ち合わせで扱い、終了処理を中断させない。"""
+    interrupted = False
+
+    def notify(signum: int, frame: FrameType | None) -> None:
+        nonlocal interrupted
+        interrupted = True
+
+    def check() -> None:
+        if interrupted:
+            raise KeyboardInterrupt
+
+    main_thread = threading.current_thread() is threading.main_thread()
+    if main_thread:
+        previous_int = signal.signal(signal.SIGINT, notify)
+        previous_term = signal.signal(signal.SIGTERM, notify)
+    try:
+        yield check
+        check()
+    finally:
+        if main_thread:
+            signal.signal(signal.SIGTERM, previous_term)
+            signal.signal(signal.SIGINT, previous_int)
+
+
+@dataclass
+class _Batch:
+    gpu: int
+    compounds: list[tuple[str, Path]]
+    tuner: BatchTuner
+    retry: bool = False
+
+    def split(self, outcomes: list[DockOutcome]) -> list[_Batch]:
+        """一括失敗の原因を切り分ける。個別に得た結果は再実行しない。"""
+        if len(outcomes) != len(self.compounds):
+            return []
+        if any(item.ok for item in outcomes):
+            if (
+                not self.retry
+                and len(outcomes) == self.tuner.suggest()
+                and all(item.ok for item in outcomes)
+            ):
+                self.tuner.grow()
+            return []
+        errors = {item.error or "" for item in outcomes}
+        if any(looks_like_oom(message) for message in errors):
+            self.tuner.shrink(len(self.compounds))
+        elif len(errors) != 1 or not re.search(
+            r"\bligands?\b|\bmolecules?\b|smiles|invalid sdf|sdf (?:parse|read)|配位子",
+            next(iter(errors)),
+            re.I,
+        ):
+            # タイムアウトや受容体・環境の異常を単一化合物まで繰り返さない。
+            return []
+        if len(self.compounds) < 2:
+            return []
+        mid = len(self.compounds) // 2
+        return [
+            _Batch(self.gpu, part, self.tuner, retry=True)
+            for part in (self.compounds[:mid], self.compounds[mid:])
+        ]
 
 
 def run_batches(
@@ -450,95 +540,137 @@ def run_batches(
     gpus: Sequence[int],
     batch_size: int | None = None,
     tuner: BatchTuner | None = None,
+    tuner_factory: Callable[[int, str], BatchTuner] | None = None,
+    heavy_atoms_by_id: Mapping[str, int] | None = None,
     on_progress: Callable[[DockOutcome], None] | None = None,
+    stop_requested: Callable[[], bool] | None = None,
+    cancelled: threading.Event | None = None,
+    initial_batches: dict[int, int] | None = None,
 ) -> list[DockOutcome]:
-    """化合物を刻んで GPU に投げる。複数GPU なら動的なキューで分配する。
+    """GPU 1枚につき実行中のバッチを1つに限る。返す順序は完了順。
 
-    返す順序は完了順なので、**呼ぶ側が入力順に並べ直すこと**。
+    分配・投入件数の調整・進捗の記録は親に集約し、ワーカには外部計算だけを任せる。
+    失敗率超過では新しい投入を止め、シグナルや例外では実行中の子孫も止める。
     """
     if not compounds:
         return []
     if not gpus:
         raise EnvironmentNotReady(
-            ErrorCode.NO_GPU, "使える GPU が無い", "`ankyra doctor --json` で確認すること"
+            ErrorCode.NO_GPU, "使える GPU が無い", "ankyra doctor --json で確認すること"
         )
 
-    active = tuner if tuner is not None else BatchTuner(initial=batch_size or DEFAULT_INITIAL_BATCH)
-    if batch_size is not None:
-        active.current = max(1, batch_size)
-
-    # 仕事は**取りに来た時点で**刻む。事前に等分しない（GPUの性能や化合物の
-    # 大きさが揃わないため）し、**事前に全部キューへ積まない**。
-    # 積んでしまうと、自動調整で投入件数が増えても同じ実行の後続バッチに反映されず、
-    # 最初の値のまま最後まで走る（初期2件で16件を流すと、学習後も8バッチすべて2件だった）。
-    pending = list(compounds)
-    pending_lock = threading.Lock()
-
-    def take_batch() -> list[tuple[str, Path]] | None:
-        """次に処理する分を取り出す。
-
-        自動（`--batch-size auto`）なら**その時点の** `suggest()` で刻む。
-        整数で指定された場合は**その値を上限**として守る。利用者が VRAM の
-        使用量を見積もって指定した値を自動拡大で超えてはいけない
-        （`--batch-size 2` で 8件を流したとき `[2, 3, 3]` になっていた）。
-        """
-        with pending_lock:
-            if not pending:
-                return None
-            take = max(
-                1, active.suggest() if batch_size is None else min(batch_size, active.suggest())
-            )
-            batch = pending[:take]
-            del pending[:take]
-            return batch
-
-    # ポーズは掃除の対象外の場所へ移す。ワーカの作業ディレクトリに置いたままだと、
-    # 呼び出し側がコピーする前にここで消える（16件で確認した時点で残り0件だった）。
-    poses_dir = workdir / "poses"
-
+    sizes = heavy_atoms_by_id or {}
+    pending: dict[str, deque[tuple[str, Path]]] = {}
+    for item in compounds:
+        bucket = size_bucket(sizes.get(item[0]))
+        if bucket not in pending:
+            pending[bucket] = deque()
+        pending[bucket].append(item)
+    devices = list(dict.fromkeys(gpus))
+    dirs = {gpu: workdir / f"gpu{gpu}_slot{slot}" for slot, gpu in enumerate(devices)}
+    tuners: dict[tuple[int, str], BatchTuner] = {}
+    retries: dict[int, deque[_Batch]] = {gpu: deque() for gpu in devices}
     results: list[DockOutcome] = []
-    results_lock = threading.Lock()
 
-    def worker(gpu: int, slot: int) -> None:
-        gpu_dir = workdir / f"gpu{gpu}_slot{slot}"
-        while True:
-            batch = take_batch()
-            if batch is None:
-                return
-            outcomes = _dock_with_retry(batch, dock=dock, workdir=gpu_dir, gpu=gpu, tuner=active)
-            # **掃除より先に**移す
-            outcomes = _relocate_poses(
-                outcomes,
-                poses_dir,
-                # そのバッチの化合物から決まる札。ワーカの作業ディレクトリは
-                # 使い回され出力名も毎回同じなので、元のパスから名前を作ると
-                # 次のバッチが前のバッチのファイルを上書きする
-                label=_short_digest("|".join(compound_id for compound_id, _ in batch)),
+    def take_batch(gpu: int) -> _Batch | None:
+        if stop_requested is not None and stop_requested():
+            return None
+        if retries[gpu]:
+            retry = retries[gpu].popleft()
+            # 最初の半分でも OOM が発生した場合は、後半にも小さい上限を適用する。
+            take = retry.tuner.suggest()
+            if len(retry.compounds) > take:
+                retries[gpu].appendleft(replace(retry, compounds=retry.compounds[take:]))
+                retry = replace(retry, compounds=retry.compounds[:take])
+            return retry
+        if not pending:
+            return None
+
+        bucket = next(iter(pending))
+        key = (gpu, bucket)
+        if key not in tuners:
+            if tuner_factory is not None:
+                active = tuner_factory(gpu, bucket)
+            elif tuner is not None:
+                active = replace(tuner, bucket=bucket)
+            else:
+                active = BatchTuner(bucket=bucket)
+            if batch_size is not None:
+                active.apply_batch_size(batch_size)
+            tuners[key] = active
+            log.info(
+                "GPU %d の %s は初期 %d 件、上限 %d 件で調整する",
+                gpu,
+                bucket,
+                active.suggest(),
+                active.limit,
+                extra={"gpu": gpu, "batch_size": active.suggest(), "tuning_key": active.key},
             )
-            with results_lock:
-                results.extend(outcomes)
-                # **このバッチの分を、全件の完了を待たずに知らせる。**
-                # 鍵を握ったまま呼ぶのは、履歴に書く順序を乱さないため
-                # （書き出しは追記だけなので短い）
-                if on_progress is not None:
-                    for outcome in outcomes:
-                        on_progress(outcome)
+        active = tuners[key]
+        queue = pending[bucket]
+        batch = [queue.popleft() for _ in range(min(active.suggest(), len(queue)))]
+        if not queue:
+            del pending[bucket]
+        if initial_batches is not None:
+            initial_batches.setdefault(gpu, len(batch))
+        return _Batch(gpu, batch, active)
 
-    threads = [
-        threading.Thread(target=worker, args=(gpu, slot), name=f"ankyra-gpu{gpu}", daemon=True)
-        for slot, gpu in enumerate(gpus)
-    ]
-    for thread in threads:
-        thread.start()
-    try:
-        for thread in threads:
-            thread.join()
-    finally:
-        # 中断されても、掴んだままの作業ディレクトリを残さない
-        for gpu in set(gpus):
-            for slot in range(len(gpus)):
-                shutil.rmtree(workdir / f"gpu{gpu}_slot{slot}", ignore_errors=True)
-    active.save()
+    def finish(job: _Batch, outcomes: list[DockOutcome]) -> None:
+        parts = job.split(outcomes)
+        if parts:
+            # 前半がさらに分割された場合も、確定した結果をすぐ履歴に残す。
+            retries[job.gpu].extendleft(reversed(parts))
+            return
+        kept = _relocate_poses(
+            outcomes,
+            workdir / "poses",
+            # ID 自体に区切り文字を含められるため、各 ID の境界を保つ。
+            label=_short_digest(json.dumps([cid for cid, _ in job.compounds])),
+        )
+        results.extend(kept)
+        if on_progress is not None:
+            for outcome in kept:
+                on_progress(outcome)
+
+    inflight: dict[Future[list[DockOutcome]], _Batch] = {}
+    free = list(devices)
+    with _watch_interrupts() as check_interrupt:
+        pool = ThreadPoolExecutor(max_workers=len(devices), thread_name_prefix="ankyra-gpu")
+        try:
+            while free or inflight:
+                for gpu in free:
+                    check_interrupt()
+                    job = take_batch(gpu)
+                    if job is not None:
+                        task = pool.submit(dock, job.compounds, dirs[gpu], gpu)
+                        inflight[task] = job
+                free.clear()
+                if not inflight:
+                    break
+                ready, _ = wait(inflight, timeout=0.2, return_when=FIRST_COMPLETED)
+                check_interrupt()
+                for task in ready:
+                    finished = inflight.pop(task)
+                    finish(finished, task.result())
+                    free.append(finished.gpu)
+        except BaseException:
+            # executor がスレッドの終了を待つ前に、外部プロセスを止める。
+            if cancelled is not None:
+                cancelled.set()
+            raise
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+            for path in dirs.values():
+                shutil.rmtree(path, ignore_errors=True)
+
+    # 同型 GPU の同一区分に複数の値がある場合は控えめな件数を残す。
+    records: dict[tuple[Path | None, str], BatchTuner] = {}
+    for active in tuners.values():
+        cache_key = (active.cache_path, active.key)
+        if cache_key not in records or active.current < records[cache_key].current:
+            records[cache_key] = active
+    for active in records.values():
+        active.save()
     return results
 
 
@@ -552,8 +684,6 @@ def _relocate_poses(
 
     移し先の名前は**そのバッチ**を表す札から作る。
     """
-    from dataclasses import replace
-
     from ankyra.prep.ligand import safe_filename
 
     # **同じファイルを指す結果が複数ある。** Uni-Dock2 は1バッチの全化合物の
@@ -575,15 +705,7 @@ def _relocate_poses(
             moved.append(replace(outcome, pose_path=None))
             continue
         poses_dir.mkdir(parents=True, exist_ok=True)
-        # 名前は**そのバッチを表す札**から作る。バッチで共有しているので
-        # 化合物 ID からは決まらず、元のパスからも決まらない
-        # （ワーカの作業ディレクトリは使い回され、出力名も毎回同じなので、
-        #   元のパスを使うと次のバッチが前のバッチのファイルを上書きする）
-        # 名前は「そのバッチの札」と「元のパス」の**両方**から作る。
-        # - 札だけ: メモリ不足で分割したとき、2つの再試行が同じ名前になる
-        #   （分割後の作業先は違うのに、バッチの札は同じなので）
-        # - 元のパスだけ: ワーカの作業先は使い回され出力名も毎回同じなので、
-        #   次のバッチが前のバッチのファイルを上書きする
+        # 同一バッチ内の異なるファイル名と、ワーカが使い回す同じパスの両方を区別する。
         target = (
             poses_dir
             / f"{safe_filename(source.stem)}_{label}_{_short_digest(source_key)}{source.suffix}"
@@ -598,52 +720,7 @@ def _short_digest(text: str) -> str:
     """名前の衝突を避けるための短いハッシュ。"""
     import hashlib
 
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
-
-
-def _dock_with_retry(
-    batch: list[tuple[str, Path]],
-    *,
-    dock: BatchRunner,
-    workdir: Path,
-    gpu: int,
-    tuner: BatchTuner,
-) -> list[DockOutcome]:
-    """1バッチを処理する。メモリ不足なら半分に割って再実行する。
-
-    1件まで割っても失敗する化合物は、理由つきで失敗として記録し、全体は止めない
-    （PLAN.md 7.2）。
-    """
-    outcomes = dock(batch, workdir, gpu)
-    failed = [o for o in outcomes if not o.ok]
-    if not failed:
-        if len(batch) >= tuner.suggest():
-            tuner.grow()
-        return outcomes
-
-    # バッチ全体が落ちていて、理由がメモリ不足に見えるなら分割して再実行する
-    all_failed = len(failed) == len(outcomes)
-    oom = any(looks_like_oom(o.error) for o in failed)
-    if all_failed and oom and len(batch) > 1:
-        tuner.shrink()
-        middle = len(batch) // 2
-        log.info(
-            "メモリ不足のため %d 件を %d 件と %d 件に分けて再実行する",
-            len(batch),
-            middle,
-            len(batch) - middle,
-        )
-        # **分けた呼び出しごとに別の作業先を使う。** 同じ場所を使い回すと、
-        # 2回目の出力 SDF が1回目のものを上書きし、前半の化合物の
-        # `pose_path` が後半だけを含むファイルを指す（実際にそうなっていた）。
-        first = _dock_with_retry(
-            batch[:middle], dock=dock, workdir=workdir / "split_a", gpu=gpu, tuner=tuner
-        )
-        second = _dock_with_retry(
-            batch[middle:], dock=dock, workdir=workdir / "split_b", gpu=gpu, tuner=tuner
-        )
-        return [*first, *second]
-    return outcomes
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
 
 
 __all__ = [
@@ -656,6 +733,7 @@ __all__ = [
     "GpuInfo",
     "discover_gpus",
     "looks_like_oom",
+    "parse_gpu_spec",
     "resolve_gpus",
     "run_batches",
     "size_bucket",

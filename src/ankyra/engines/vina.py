@@ -45,15 +45,9 @@ VINA_DEFAULT_ENERGY_RANGE: Final[float] = 3.0
 #: 1化合物を待つ上限（秒）。判断14 により1時間以上にする。
 DEFAULT_LIGAND_TIMEOUT_S: Final[float] = 3600.0
 
-#: ``REMARK VINA RESULT:`` の3つの数値。
-_RESULT_RE: Final[re.Pattern[str]] = re.compile(
-    r"^REMARK\s+VINA\s+RESULT:\s*(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)"
-)
-
-#: ``REMARK INTER:`` のような1つの数値を持つ行。
-_LABELLED_RE: Final[re.Pattern[str]] = re.compile(
-    r"^REMARK\s+(INTER \+ INTRA|INTER|INTRA|UNBOUND):\s*(-?\d+\.?\d*)"
-)
+_NUMBER = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?=\s|$)"
+_RESULT_RE = re.compile(rf"^REMARK\s+VINA\s+RESULT:\s*{_NUMBER}\s+{_NUMBER}\s+{_NUMBER}")
+_LABELLED_RE = re.compile(rf"^REMARK\s+(INTER \+ INTRA|INTER|INTRA|UNBOUND):\s*{_NUMBER}")
 
 _LABEL_TO_FIELD: Final[dict[str, str]] = {
     "INTER + INTRA": "inter_plus_intra",
@@ -73,7 +67,7 @@ def parse_vina_output(text: str) -> list[PoseScore]:
     current: dict[str, float] | None = None
 
     for line in text.splitlines():
-        if line.startswith("MODEL"):
+        if line.startswith(("MODEL", "ENDMDL")):
             current = None
             continue
         result = _RESULT_RE.match(line)
@@ -92,7 +86,7 @@ def parse_vina_output(text: str) -> list[PoseScore]:
             )
             continue
         labelled = _LABELLED_RE.match(line)
-        if labelled is not None and poses:
+        if labelled is not None and current is not None:
             field_name = _LABEL_TO_FIELD[labelled.group(1)]
             # PoseScore は凍結しているので、最後のポーズを作り直して差し替える
             last = poses[-1]
@@ -364,8 +358,18 @@ class VinaEngine:
             )
         requested = self.workers if self.workers is not None else default_workers()
         self.used_workers = max(1, min(requested, len(tasks)))
-        outcomes = map_unordered(dock_one, tasks, workers=self.used_workers, on_result=on_progress)
-        return order_by_input([cid for cid, _ in request.compounds], outcomes)
+        outcomes = map_unordered(
+            dock_one,
+            tasks,
+            workers=self.used_workers,
+            on_result=on_progress,
+            stop_requested=request.stop_requested,
+        )
+        ids = [cid for cid, _ in request.compounds]
+        if request.stop_requested and request.stop_requested():
+            done = {o.compound_id for o in outcomes}
+            ids = [cid for cid in ids if cid in done]
+        return order_by_input(ids, outcomes)
 
 
 __all__ = [
