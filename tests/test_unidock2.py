@@ -939,7 +939,9 @@ def test_gpu_cli_to_yaml_and_progress(
     if command == "al":
         args.extend(["--max-iter", "1", "--sample-num", "2", "--seed", "42"])
     if stop:
-        args.extend(["--batch-size", "1", "--max-failure-rate", "0.5"])
+        args.extend(
+            ["--batch-size", "1", "--max-failure-rate", "0.5", "--failure-rate-min-samples", "1"]
+        )
     output = io.StringIO()
     assert cli.main(args, stdout=output) == (3 if stop else 0)
     data = json.loads(output.getvalue())

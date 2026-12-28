@@ -349,3 +349,33 @@ def test_stop_drains_only_submitted_cpu_tasks() -> None:
     )
     assert seen == results
     assert sorted(results) == [0, 2]
+
+
+def test_single_worker_stops_before_advancing_the_input() -> None:
+    from collections.abc import Iterator
+
+    seen: list[int] = []
+
+    def tasks() -> Iterator[tuple[int]]:
+        yield (3,)
+        pytest.fail("停止後の入力を前処理した")
+
+    assert map_unordered(
+        _double, tasks(), workers=1, on_result=seen.append, stop_requested=lambda: bool(seen)
+    ) == [6]
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_cpu_rechecks_stop_after_preparing_the_next_input(workers: int) -> None:
+    from collections.abc import Iterator
+
+    stopped = False
+
+    def tasks() -> Iterator[tuple[int]]:
+        nonlocal stopped
+        yield (3,)
+        stopped = True
+        yield (4,)
+        pytest.fail("停止後の入力を前処理した")
+
+    assert map_unordered(_double, tasks(), workers=workers, stop_requested=lambda: stopped) == [6]

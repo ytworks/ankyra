@@ -120,7 +120,7 @@ def test_dock_stops_and_resumes_only_unfinished(
 
     monkeypatch.setattr(vina, "vina_binary", lambda: "vina")
     monkeypatch.setattr(vina, "dock_one", fake)
-    code, data = run(*args, "--max-failure-rate", "0.5")
+    code, data = run(*args, "--max-failure-rate", "0.5", "--failure-rate-min-samples", "1")
     assert code == 3
     assert called == ["A"]
     DockResult.model_validate(data)
@@ -374,3 +374,79 @@ def test_read_only_dock_resume_plan(
         assert run(*preview)[0] == 0
         assert run(*args, "--resume")[0] == 2
         assert progress.read_bytes() == before[progress]
+
+
+@pytest.mark.parametrize("command", ["dock", "prep"])
+@pytest.mark.parametrize(
+    ("n", "failed", "exceeded", "left"),
+    [(21, 1, False, 0), (21, 2, False, 0), (21, 3, True, 1), (4, 1, True, 0)],
+)
+def test_failure_minimum_and_final_ratio(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    n: int,
+    failed: int,
+    exceeded: bool,
+    left: int,
+) -> None:
+    from ankyra.engines import vina
+
+    args = dock_args(
+        tmp_path, "".join(f"ID{i},{'[Zn+2]' if i < failed else 'CCO'}\n" for i in range(n))
+    )
+    if command == "prep":
+        args = [
+            "prep",
+            "ligands",
+            "--format",
+            "sdf",
+            "--libpath",
+            args[4],
+            "--outdir",
+            str(tmp_path / "prep"),
+        ]
+    monkeypatch.setattr(vina, "vina_binary", lambda: "fake")
+    monkeypatch.setattr(vina, "dock_one", lambda cid, *a, **kw: DockOutcome(cid, -1.0))
+    args.extend(["--max-failure-rate", "0.1"])
+    assert run(*args, "--dry-run")[1]["settings"]["failure_rate_min_samples"] == 20
+    assert run(*args, "--failure_rate_min_samples", "0", "--dry-run")[0] == 2
+    config = tmp_path / "opts.json"
+    config.write_text('{"failure_rate_min_samples":true}')
+    assert run(*args, "--config", str(config), "--dry-run")[0] == 2
+    config.write_text('{"failure_rate_min_samples":2}')
+    assert (
+        run(*args, "--config", str(config), "--dry-run")[1]["settings"]["failure_rate_min_samples"]
+        == 2
+    )
+    code, data = run(*args)
+    assert code == 3
+    assert data["n_failed"] == failed
+    assert data["failure_rate_exceeded"] is exceeded
+    assert data["n_unprocessed"] == left
+
+
+def test_dock_limit_does_not_restart_auto_tuning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ankyra.engines import unidock2
+    from ankyra.parallel import gpu
+
+    args = dock_args(tmp_path, "".join(f"ID{i},CCO\n" for i in range(40)))
+    receptor = tmp_path / "test.dms"
+    receptor.write_bytes(b"dms")
+    args[2] = str(receptor)
+    monkeypatch.setattr(gpu, "discover_gpus", lambda: [gpu.GpuInfo(0, "Test", 96 * 1024)])
+    monkeypatch.setattr(unidock2, "unidock2_binary", lambda: "fake")
+    monkeypatch.setattr(unidock2, "_engine_version", lambda _: "test")
+    monkeypatch.setattr(cli, "_engine_versions", lambda _: {})
+    monkeypatch.setattr(doctor, "collect_gpus", lambda: ([], None, None, None))
+    batches = []
+
+    def dock(batch: list[tuple[str, Path]], **kwargs: Any) -> list[DockOutcome]:
+        batches.append(len(batch))
+        return [DockOutcome(cid, -1.0) for cid, _ in batch]
+
+    monkeypatch.setattr(unidock2, "dock_batch", dock)
+    code, data = run(*args, "--engine", "unidock2", "--max-failure-rate", "0.1", "--no-cache")
+    assert code == 0 and data["n_docked"] == 40 and batches == [16, 24]

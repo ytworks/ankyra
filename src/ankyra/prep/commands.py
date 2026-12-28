@@ -54,16 +54,26 @@ class CommandResult:
     resolved_settings: dict[str, Any] | None = None
 
 
+DEFAULT_FAILURE_RATE_MIN_SAMPLES: Final = 20
+
+
 @dataclass
 class FailureLimit:
     """今回結果が確定した化合物だけで判定する。上限を一度超えたら再投入しない。"""
 
     maximum: float
+    min_samples: int = DEFAULT_FAILURE_RATE_MIN_SAMPLES
     completed: int = 0
     failed: int = 0
     exceeded: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.min_samples) is not int or self.min_samples < 1:
+            raise UsageError(
+                ErrorCode.INVALID_ARGUMENT,
+                "--failure-rate-min-samples が範囲外である",
+                "1 以上の整数を指定すること",
+            )
         if not 0 <= self.maximum <= 1:
             raise UsageError(
                 ErrorCode.INVALID_ARGUMENT,
@@ -74,6 +84,8 @@ class FailureLimit:
     def record(self, success: bool) -> None:
         self.completed += 1
         self.failed += int(not success)
+        if self.maximum != 0 and self.completed < self.min_samples:
+            return
         if not self.exceeded and self.failed / self.completed > self.maximum:
             self.exceeded = True
             log.error(
@@ -83,6 +95,10 @@ class FailureLimit:
                 self.maximum,
                 extra={"code": ErrorCode.FAILURE_RATE_EXCEEDED},
             )
+
+    def final_exceeded(self) -> bool:
+        """途中停止は取り消さない。母数に届かず完走した場合も最終比率を報告する。"""
+        return self.exceeded or (self.completed > 0 and self.failed / self.completed > self.maximum)
 
     def stopped(self) -> bool:
         return self.exceeded
@@ -152,6 +168,7 @@ def run_prep_ligands(
     idcol: str = DEFAULT_ID_COLUMN,
     seed: int | None = None,
     max_failure_rate: float = 1.0,
+    failure_rate_min_samples: int = DEFAULT_FAILURE_RATE_MIN_SAMPLES,
     dry_run: bool = False,
 ) -> CommandResult:
     """化合物リストを読み、エラー化合物を除いて、エンジンの入力形式で書き出す。
@@ -163,6 +180,7 @@ def run_prep_ligands(
         idcol: ID 列の列名。
         seed: 3次元座標生成のシード。指定すると結果が再現する（§4.4 項目9）。
         max_failure_rate: この割合を超えて失敗したら次の化合物を処理しない。
+        failure_rate_min_samples: 失敗率を判定し始める件数。上限0なら初回失敗で停止。
         dry_run: 実行せずに予定を返す。
     """
     if fmt not in ("pdbqt", "sdf"):
@@ -173,7 +191,7 @@ def run_prep_ligands(
         )
 
     validate_seed(seed)
-    limit = FailureLimit(max_failure_rate)
+    limit = FailureLimit(max_failure_rate, failure_rate_min_samples)
     library = read_library(libpath, idcol=idcol)
     target = Path(outdir)
 
@@ -188,6 +206,7 @@ def run_prep_ligands(
                     "idcol": idcol,
                     "seed": seed,
                     "max_failure_rate": max_failure_rate,
+                    "failure_rate_min_samples": failure_rate_min_samples,
                 },
                 # 配位子の変換は外部コマンドを呼ばない（RDKit と Meeko をライブラリとして使う）
                 "planned_commands": [],
@@ -240,7 +259,7 @@ def run_prep_ligands(
             "n_prepared": prepared,
             "n_failed": limit.failed,
             "n_unprocessed": len(library) - limit.completed,
-            "failure_rate_exceeded": limit.exceeded,
+            "failure_rate_exceeded": limit.final_exceeded(),
             "failed": failures,
             "failed_by_reason": _count_by_reason(failures),
             "output": outputs,
@@ -258,9 +277,11 @@ def _count_by_reason(failures: list[dict[str, str]]) -> dict[str, int]:
 
 
 __all__ = [
+    "DEFAULT_FAILURE_RATE_MIN_SAMPLES",
     "SECONDS_PER_LIGAND",
     "SECONDS_PER_RECEPTOR",
     "CommandResult",
+    "FailureLimit",
     "run_prep_ligands",
     "run_prep_receptor",
 ]

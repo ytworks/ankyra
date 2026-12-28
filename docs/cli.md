@@ -72,9 +72,13 @@
 
 0 以上 1 以下の割合を指定する。既定は 1.0 で、全件処理を試みる。`al` は対象外。
 
-- 今回結果が確定した件数のうち、失敗した件数の割合が上限を**超えた時点**で新規投入を止める。
+- 今回の確定件数が `--failure-rate-min-samples`（1以上の整数、既定20）に達してから、
+  失敗率が上限を**超えた時点**で新規投入を止める。上限0なら最初の失敗で停止する。
+  件数に達しないまま処理が終わった場合も、最終的な割合を `failure_rate_exceeded` に反映する。
   前処理の失敗も数える。`--resume` で再利用した結果は分母と分子の両方から除く。
-- 実行中の結果は回収する。完了した分だけをファイルに書き、終了コード3を返す。
+- `dock` は空いたワーカや GPU ごとに次の入力を準備し、GPU の自動調整を継続する。
+  停止後は実行中の結果を回収し、完了した分だけをファイルに書いて終了コード3を返す。
+  先読みしただけの化合物や未投入の再試行は未処理件数に含める。
   `dock` は `progress.jsonl` を使って未処理分を再開できる。
 - JSON の `failure_rate_exceeded` は上限超過の有無、`n_unprocessed` は未処理件数を示す。
   上限以下でも、失敗が1件以上あれば終了コードは3になる。
@@ -250,7 +254,7 @@ DMS は Uni-Dock2 では「準備済み」として扱われ、受容体の前�
 
 ```
 ankyra prep ligands --libpath FILE [--format {pdbqt,sdf}] [--idcol NAME]
-                    [--outdir DIR] [--max-failure-rate RATE] [--seed N]
+                    [--outdir DIR] [--max-failure-rate RATE] [--failure-rate-min-samples N] [--seed N]
                     [--dry-run] [--json]
 ```
 
@@ -278,7 +282,8 @@ ankyra dock --engine {vina,unidock2} --pdb FILE --libpath FILE
             [--gpus SPEC] [--batch-size auto|N] [--max-batch-size N]  # Uni-Dock2
             [--vram-fraction R] [--cache-dir DIR] [--no-cache]
             [--template-sdf FILE] [--core-atom-mapping FILE] [--min-core-atoms N]
-            [--is-dump] [--resume | --force] [--seed N] [--max-failure-rate R] [--dry-run] [--json]
+            [--is-dump] [--resume | --force] [--seed N] [--max-failure-rate R]
+            [--failure-rate-min-samples N] [--dry-run] [--json]
 ```
 
 `--engine` は `--sf-name` という名前でも受け付ける（能動学習と同じ引数名）。

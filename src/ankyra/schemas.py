@@ -234,6 +234,10 @@ def arguments_schema(parser: argparse.ArgumentParser, *, title: str) -> dict[str
                 entry["maxItems"] = action.nargs
         if "type" in entry and dest not in required:
             entry["type"] = [entry["type"], "null"]
+            if dest == "failure_rate_min_samples":
+                entry["minimum"] = 1
+            if dest == "max_failure_rate":
+                entry.update(minimum=0, maximum=1)
             if dest in ("gpus", "batch_size"):
                 entry["type"].append("integer")
                 entry["minimum"] = 0 if dest == "gpus" else 1
@@ -247,7 +251,7 @@ def arguments_schema(parser: argparse.ArgumentParser, *, title: str) -> dict[str
         "type": "object",
         "description": (
             "このコマンドが受け付ける項目。--config のファイルにも同じ名前で書ける。"
-            "既定値は載せない（引数の既定は None で、実際の既定は処理側にある）"
+            "既定値は各コマンドのヘルプを参照"
         ),
         "properties": properties,
         "additionalProperties": False,

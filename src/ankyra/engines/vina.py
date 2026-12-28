@@ -26,7 +26,7 @@ import re
 import shutil
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -327,28 +327,26 @@ class VinaEngine:
         # エンジンが無い場合はここで止める。化合物ごとの失敗として件数ぶん
         # 並べるのではなく、実行環境の不足（終了コード4）として返す。
         binary = vina_binary()
-        poses_dir = request.workdir / "poses"
-        tasks = [
-            (
-                compound_id,
-                ligand,
-                {
-                    "receptor": request.receptor,
-                    "center": request.center,
-                    "size": request.size,
-                    "outdir": poses_dir,
-                    "settings": self.settings,
-                    "seed": request.seed,
-                    "keep_pose": request.dump_poses,
-                    "binary": binary,
-                },
-            )
-            for compound_id, ligand in request.compounds
-        ]
-        # ワーカ数をここで確定させてから渡す。`map_unordered` に任せると
-        # 実際に何並列で走ったのかを出力の JSON に載せられない。
-        # （同じ式を `map_unordered` 側も持っているが、確定済みの値を渡すので
-        #   そちらの計算は何もしない）
+        kwargs = {
+            "receptor": request.receptor,
+            "center": request.center,
+            "size": request.size,
+            "outdir": request.workdir / "poses",
+            "settings": self.settings,
+            "seed": request.seed,
+            "keep_pose": request.dump_poses,
+            "binary": binary,
+        }
+        ids = [cid for cid, _ in request.compounds]
+
+        def tasks() -> Iterator[tuple[Any, ...]]:
+            for cid, path in request.compounds:
+                yield cid, path, kwargs
+            if request.remaining_compounds is not None:
+                for cid, path, _ in request.remaining_compounds:
+                    ids.append(cid)
+                    yield cid, path, kwargs
+
         self.used_seed = request.seed
         if request.seed is None or request.seed == 0:
             log.warning(
@@ -357,15 +355,16 @@ class VinaEngine:
                 "--seed を指定していない" if request.seed is None else "--seed 0 を指定した",
             )
         requested = self.workers if self.workers is not None else default_workers()
-        self.used_workers = max(1, min(requested, len(tasks)))
+        if request.remaining_compounds is None:
+            requested = min(requested, len(request.compounds))
         outcomes = map_unordered(
             dock_one,
-            tasks,
-            workers=self.used_workers,
+            tasks(),
+            workers=requested,
             on_result=on_progress,
             stop_requested=request.stop_requested,
         )
-        ids = [cid for cid, _ in request.compounds]
+        self.used_workers = min(requested, len(outcomes))
         if request.stop_requested and request.stop_requested():
             done = {o.compound_id for o in outcomes}
             ids = [cid for cid in ids if cid in done]
