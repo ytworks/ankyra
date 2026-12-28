@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
@@ -241,17 +242,17 @@ def check_progress_paths(*paths: Path, resume: bool, force: bool) -> None:
                 raise _existing_progress(path)
 
 
-def reset_progress(path: str | Path, *, force: bool = False) -> None:
-    """事前検査後の前処理中に他の実行が作った履歴も、明示指定なしには置換しない。"""
+def reset_progress(path: str | Path, *, force: bool = False) -> os.stat_result | None:
+    """新規に排他作成したファイルだけ、作成元を確認できるよう情報を返す。"""
     if force:
         with atomic_write(path):
             pass
-        return
+        return None
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with target.open("xb"):
-            pass
+        with target.open("xb") as handle:
+            return os.fstat(handle.fileno())
     except FileExistsError as exc:
         raise _existing_progress(target) from exc
 

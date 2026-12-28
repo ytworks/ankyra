@@ -48,9 +48,9 @@ from ankyra.io.results import (
     append_progress,
     check_progress_paths,
     load_progress,
-    reset_progress,
     settings_fingerprint,
 )
+from ankyra.io.run_guard import progress_session
 from ankyra.logging_setup import configure_logging
 from ankyra.manifest import RunStarted
 from ankyra.prep.commands import CommandResult
@@ -509,79 +509,83 @@ def run_al(
         )
         return CommandResult(payload=payload, exit_code=ExitCode.OK)
 
-    featurizer = Featurizer(radius=degrees, nbits=nbits)
-    if resume:
-        state = load_state(resultpath, settings=resume_values, featurize=featurizer)
-    else:
-        assert groups is not None
-        seed_global(seed)
-        state = _initial_state(groups, featurizer)
-    del groups
-    if on_start is not None:
-        on_start(outdir, settings)
-    engine_settings: dict[str, Any] = {}
-    inputs = _CycleInputs()
-    dock = build_dock_function(
-        engine=engine,
-        pdb=pdb,
-        box=box,
-        resultpath=resultpath,
-        seed=seed,
-        is_dump=is_dump,
-        reference=reference,
-        min_core_atoms=min_core_atoms,
-        options=options,
-        resolved_mapping=resolved_mapping,
-        use_cache=use_cache,
-        cache_dir=cache_dir,
-        state=state,
-        inputs=inputs,
-        settings_sink=engine_settings,
-        resume=resume,
-    )
-
-    if not resume:
-        check_progress_paths(state_path(outdir), resume=False, force=force)
-        reset_progress(outdir / AL_DOCKING_PROGRESS, force=force)
-    outdir.mkdir(parents=True, exist_ok=True)
-    configure_logging(
-        log_format="json" if log_format == "json" else "text",
-        level=logging.DEBUG if debug else logging.INFO,
-        quiet=quiet,
-        logfile=output_path(resultpath, LOG_FILENAME),
-    )
-    if not resume:
-        # 最初の選択に使う乱数状態も保存する。1サイクル目の中断も通常の再開と同じ。
-        save_state(resultpath, state, settings=resume_values)
-
-    def surrogate_factory() -> EnsembleSurrogate:
-        return EnsembleSurrogate(
-            trainer=OptunaLGBMFoldTrainer(seed=seed, time_budget_s=DEFAULT_TIME_BUDGET_S)
+    with progress_session(
+        outdir / AL_DOCKING_PROGRESS, resume=resume, force=force, checkpoint=state_path(outdir)
+    ) as session:
+        featurizer = Featurizer(radius=degrees, nbits=nbits)
+        if resume:
+            state = load_state(resultpath, settings=resume_values, featurize=featurizer)
+        else:
+            assert groups is not None
+            seed_global(seed)
+            state = _initial_state(groups, featurizer)
+        del groups
+        if on_start is not None:
+            on_start(outdir, settings)
+        engine_settings: dict[str, Any] = {}
+        inputs = _CycleInputs()
+        dock = build_dock_function(
+            engine=engine,
+            pdb=pdb,
+            box=box,
+            resultpath=resultpath,
+            seed=seed,
+            is_dump=is_dump,
+            reference=reference,
+            min_core_atoms=min_core_atoms,
+            options=options,
+            resolved_mapping=resolved_mapping,
+            use_cache=use_cache,
+            cache_dir=cache_dir,
+            state=state,
+            inputs=inputs,
+            settings_sink=engine_settings,
+            resume=resume,
         )
 
-    deps = Deps(
-        dock=dock,
-        surrogate_factory=surrogate_factory,
-        # 落とした化合物の ID と理由を状態に積む（再開後も残り、結果に出る）
-        error_filter=build_error_filter(embed_seed=seed, excluded=state.excluded, inputs=inputs),
-    )
+        if not resume:
+            session.reset()
+        configure_logging(
+            log_format="json" if log_format == "json" else "text",
+            level=logging.DEBUG if debug else logging.INFO,
+            quiet=quiet,
+            logfile=output_path(resultpath, LOG_FILENAME),
+        )
+        if not resume:
+            # 最初の選択に使う乱数状態も保存する。1サイクル目の中断も通常の再開と同じ。
+            save_state(resultpath, state, settings=resume_values)
+            session.track_initial_state(state.cycle)
 
-    resumed_from_cycle = state.cycle if resume else None
+        def surrogate_factory() -> EnsembleSurrogate:
+            return EnsembleSurrogate(
+                trainer=OptunaLGBMFoldTrainer(seed=seed, time_budget_s=DEFAULT_TIME_BUDGET_S)
+            )
 
-    def checkpoint(current: ALState, report: CycleReport) -> None:
-        """1サイクルが完全に終わってから状態を書く（PLAN.md §7.1）。"""
-        save_state(resultpath, current, settings=resume_values)
+        deps = Deps(
+            dock=dock,
+            surrogate_factory=surrogate_factory,
+            # 落とした化合物の ID と理由を状態に積む（再開後も残り、結果に出る）
+            error_filter=build_error_filter(
+                embed_seed=seed, excluded=state.excluded, inputs=inputs
+            ),
+        )
 
-    reports = run_active_learning(
-        state,
-        deps,
-        sample_num=sample_num,
-        max_iter=max_iter,
-        min_score_cutoff=min_score_cutoff,
-        max_score_cutoff=max_score_cutoff,
-        resultpath=resultpath,
-        on_cycle_end=checkpoint,
-    )
+        resumed_from_cycle = state.cycle if resume else None
+
+        def checkpoint(current: ALState, report: CycleReport) -> None:
+            """1サイクルが完全に終わってから状態を書く（PLAN.md §7.1）。"""
+            save_state(resultpath, current, settings=resume_values)
+
+        reports = run_active_learning(
+            state,
+            deps,
+            sample_num=sample_num,
+            max_iter=max_iter,
+            min_score_cutoff=min_score_cutoff,
+            max_score_cutoff=max_score_cutoff,
+            resultpath=resultpath,
+            on_cycle_end=checkpoint,
+        )
 
     # ドッキングが失敗した化合物は `Docking` が NaN のまま計算済み一覧に残る
     # （PLAN.md §4.4-5 の判断。これは維持する）。だが**終了コードを常に0にすると、
