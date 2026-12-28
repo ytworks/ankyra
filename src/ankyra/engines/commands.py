@@ -14,7 +14,8 @@
 from __future__ import annotations
 
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final
@@ -32,11 +33,12 @@ from ankyra.io.results import (
     append_progress,
     check_progress_paths,
     load_progress,
-    reset_progress,
     settings_fingerprint,
     write_dock_results,
 )
+from ankyra.io.run_guard import progress_session
 from ankyra.logging_setup import get_logger
+from ankyra.manifest import RunStarted
 from ankyra.parallel.gpu import (
     DEFAULT_MAX_BATCH,
     DEFAULT_VRAM_FRACTION,
@@ -52,6 +54,7 @@ from ankyra.prep.ligand import (
     write_sdf_files,
 )
 from ankyra.prep.receptor import ReceptorFormat, prepare_receptor
+from ankyra.prep.template import ReferenceMolecule
 
 log = get_logger("dock")
 
@@ -80,6 +83,86 @@ def merge_engine_settings(settings_sink: dict[str, Any], settings: dict[str, Any
         if "initial_batch_size" in settings_sink:
             settings["initial_batch_size"] = settings_sink["initial_batch_size"]
     settings_sink.update(settings)
+
+
+def dispatch_ligands(
+    ligands: Iterable[PreparedLigand],
+    *,
+    engine_name: EngineName,
+    receptor: Path,
+    box: Box,
+    reference: ReferenceMolecule | None,
+    min_core_atoms: int | None,
+    seed: int | None,
+    dump_poses: bool,
+    limit: FailureLimit,
+    record: Callable[[DockOutcome], None],
+    create_engine: Callable[[], DockingEngine],
+    engine_settings: dict[str, Any],
+) -> None:
+    """dock または AL の1サイクル分を同じプールで処理し、停止後も実行中の結果を拾う。"""
+    from ankyra.prep.template import filter_by_common_core
+
+    def prepared_inputs(workdir: Path) -> Iterator[tuple[str, Path, int | None]]:
+        for ligand in ligands:
+            if limit.exceeded:
+                break
+            cid = ligand.id
+            if reference is not None:
+                _, dropped = filter_by_common_core(
+                    reference, [ligand], min_core_atoms=min_core_atoms
+                )
+                if dropped:
+                    record(
+                        DockOutcome(cid, error=dropped[0].detail, failure_reason=dropped[0].reason)
+                    )
+                    continue
+            inputs = _write_ligand_inputs(engine_name, [ligand], workdir)
+            if inputs.failures:
+                failure = inputs.failures[0]
+                record(DockOutcome(cid, error=failure["detail"], failure_reason=failure["reason"]))
+                continue
+            for compound_id, path in inputs.compounds:
+                yield (
+                    compound_id,
+                    path,
+                    ligand.heavy_atom_count if engine_name == "unidock2" else None,
+                )
+
+    with tempfile.TemporaryDirectory(prefix="ankyra-dock-") as work:
+        workdir = Path(work)
+        stream = prepared_inputs(workdir)
+        # 制限時は最初の有効な入力でエンジンを起動し、以降は空き枠に応じて補充する。
+        # 制限なしのときは従来どおり全件を渡して GPU のサイズ別グループを作れるようにする。
+        compounds: list[tuple[str, Path]] = []
+        atom_counts: dict[str, int] = {}
+        for cid, path, count in stream:
+            compounds.append((cid, path))
+            if count is not None:
+                atom_counts[cid] = count
+            if limit.maximum < 1:
+                break
+        if compounds:
+            impl = create_engine()
+            request = DockRequest(
+                compounds=compounds,
+                remaining_compounds=stream if limit.maximum < 1 else None,
+                receptor=receptor,
+                center=box.center,
+                size=box.size,
+                workdir=workdir,
+                dump_poses=dump_poses,
+                seed=seed,
+                heavy_atoms_by_id=atom_counts,
+                stop_requested=limit.stopped,
+            )
+            outcomes = impl.dock(request, on_progress=record)
+            for outcome in outcomes:
+                record(outcome)
+            # 停止後に一括 OOM が返ると、投入済みでも確定結果が無い場合がある。
+            actual = impl.describe()
+            if outcomes or actual.get("gpus"):
+                merge_engine_settings(engine_settings, actual)
 
 
 def run_dock(
@@ -111,13 +194,14 @@ def run_dock(
     batch_size: int | None = None,
     max_batch_size: int | None = None,
     vram_fraction: float | None = None,
+    on_start: RunStarted | None = None,
     dry_run: bool = False,
+    _output_stack: ExitStack | None = None,
 ) -> CommandResult:
     """ドッキングを1回走らせる。"""
     from ankyra.prep.template import (
         REASON_NO_COMMON_CORE,
         default_min_core_atoms,
-        filter_by_common_core,
         load_core_atom_mapping,
         load_reference,
         resolve_core_atom_mapping,
@@ -242,145 +326,112 @@ def run_dock(
                 payload["receptor_check"] = "pending_conversion" if needs_conversion else "verified"
         return CommandResult(payload=payload, exit_code=ExitCode.OK)
 
-    receptor = prepare_receptor(
-        pdb,
-        fmt=fmt,
-        cache=PrepCache(cache_dir, kind="receptor") if use_cache else None,
-        private_outdir=outdir / PRIVATE_WORK_DIRNAME,
-    )
-    stamp = make_stamp(receptor.path)
-    if not resume:
-        reset_progress(progress_path)
-    results = load_progress(progress_path, stamp=stamp) if resume else {}
-    n_resumed = len(results)
-    store = PoseStore(outdir / "poses")
+    with progress_session(
+        progress_path, resume=resume, force=force, output_stack=_output_stack
+    ) as session:
+        if on_start is not None:
+            on_start(outdir, settings)
+        receptor = prepare_receptor(
+            pdb,
+            fmt=fmt,
+            cache=PrepCache(cache_dir, kind="receptor") if use_cache else None,
+            private_outdir=outdir / PRIVATE_WORK_DIRNAME,
+        )
+        stamp = make_stamp(receptor.path)
+        if not resume:
+            session.reset()
+        results = load_progress(progress_path, stamp=stamp) if resume else {}
+        n_resumed = len(results)
+        store = PoseStore(outdir / "poses")
 
-    def record(outcome: DockOutcome) -> None:
-        if outcome.compound_id in results:
-            return
-        saved = store.keep(outcome) if dump_poses else outcome
-        append_progress(progress_path, [saved], stamp=stamp)
-        results[saved.compound_id] = saved
-        limit.record(saved.ok)
+        def record(outcome: DockOutcome) -> None:
+            if outcome.compound_id in results:
+                return
+            saved = store.keep(outcome) if dump_poses else outcome
+            append_progress(progress_path, [saved], stamp=stamp)
+            results[saved.compound_id] = saved
+            limit.record(saved.ok)
 
-    def prepared_inputs(workdir: Path) -> Iterator[tuple[str, Path, int | None]]:
-        # 前処理の失敗も親で確定し、しきい値に達したら次の入力を作らない。
-        for cid in ids:
-            if limit.exceeded:
-                break
-            if cid in results:
-                continue
-            ligand = prepare_one(cid, smiles_by_id[cid], embed_seed=seed)
-            if isinstance(ligand, DroppedCompound):
-                record(DockOutcome(cid, error=ligand.detail, failure_reason=ligand.reason))
-                continue
-            if reference is not None:
-                _, dropped = filter_by_common_core(
-                    reference, [ligand], min_core_atoms=min_core_atoms
-                )
-                if dropped:
-                    record(
-                        DockOutcome(cid, error=dropped[0].detail, failure_reason=dropped[0].reason)
-                    )
+        def prepared_ligands() -> Iterator[PreparedLigand]:
+            for cid in ids:
+                if limit.exceeded:
+                    break
+                if cid in results:
                     continue
-            inputs = _write_ligand_inputs(engine_name, [ligand], workdir)
-            if inputs.failures:
-                failure = inputs.failures[0]
-                record(DockOutcome(cid, error=failure["detail"], failure_reason=failure["reason"]))
-                continue
-            for compound_id, path in inputs.compounds:
-                yield (
-                    compound_id,
-                    path,
-                    ligand.heavy_atom_count if engine_name == "unidock2" else None,
-                )
+                ligand = prepare_one(cid, smiles_by_id[cid], embed_seed=seed)
+                if isinstance(ligand, DroppedCompound):
+                    record(DockOutcome(cid, error=ligand.detail, failure_reason=ligand.reason))
+                else:
+                    yield ligand
 
-    engine_settings: dict[str, Any] = {}
-    with tempfile.TemporaryDirectory(prefix="ankyra-dock-") as work:
-        workdir = Path(work)
-        stream = prepared_inputs(workdir)
-        # 制限時は最初の有効な入力でエンジンを起動し、以降は空き枠に応じて補充する。
-        # 制限なしのときは従来どおり全件を渡して GPU のサイズ別グループを作れるようにする。
-        compounds: list[tuple[str, Path]] = []
-        atom_counts: dict[str, int] = {}
-        for cid, path, count in stream:
-            compounds.append((cid, path))
-            if count is not None:
-                atom_counts[cid] = count
-            if limit.maximum < 1:
-                break
-        if compounds:
-            impl = _build_engine(
+        engine_settings: dict[str, Any] = {}
+        dispatch_ligands(
+            prepared_ligands(),
+            engine_name=engine_name,
+            receptor=receptor.path,
+            box=box,
+            reference=reference,
+            min_core_atoms=min_core_atoms,
+            seed=seed,
+            dump_poses=dump_poses,
+            limit=limit,
+            record=record,
+            create_engine=lambda: _build_engine(
                 engine_name,
                 **options,
                 template_sdf=template_sdf,
                 resolved_mapping=mapping,
                 use_cache=use_cache,
                 cache_dir=cache_dir,
-            )
-            request = DockRequest(
-                compounds=compounds,
-                remaining_compounds=stream if limit.maximum < 1 else None,
-                receptor=receptor.path,
-                center=box.center,
-                size=box.size,
-                workdir=workdir,
-                dump_poses=dump_poses,
-                seed=seed,
-                heavy_atoms_by_id=atom_counts,
-                stop_requested=limit.stopped,
-            )
-            outcomes = impl.dock(request, on_progress=record)
-            for outcome in outcomes:
-                record(outcome)
-            # 停止後に一括 OOM が返ると、投入済みでも確定結果が無い場合がある。
-            actual = impl.describe()
-            if outcomes or actual.get("gpus"):
-                merge_engine_settings(engine_settings, actual)
+            ),
+            engine_settings=engine_settings,
+        )
 
-    ordered = [results[cid] for cid in ids if cid in results]
-    result_path = outdir / DOCK_RESULT_FILENAME
-    write_dock_results(result_path, ordered, smiles_by_id=smiles_by_id)
-    failures = [
-        {
-            "id": o.compound_id,
-            "smiles": smiles_by_id[o.compound_id],
-            "reason": o.failure_reason or "engine_failed",
-            "detail": o.error or "",
-        }
-        for o in ordered
-        if not o.ok
-    ]
-    reference_info = None
-    if reference is not None:
-        reference_info = {
-            **reference.to_dict(),
-            "min_core_atoms": min_core_atoms,
-            "n_dropped_by_core": sum(o.failure_reason == REASON_NO_COMMON_CORE for o in ordered),
-        }
-        if mapping is not None:
-            reference_info["n_core_atom_mapping"] = len(mapping)
-    return CommandResult(
-        payload={
-            "engine": engine_name,
-            "engine_settings": engine_settings or None,
-            "reference": reference_info,
-            "receptor": receptor.to_dict(),
-            "box": box.to_dict(),
-            "n_input": len(ids),
-            "n_docked": sum(o.ok for o in ordered),
-            "n_failed": len(failures),
-            "n_resumed": n_resumed,
-            "n_unprocessed": len(ids) - len(ordered),
-            "failure_rate_exceeded": limit.final_exceeded(),
-            "summary": summarize(ordered),
-            "failed": failures,
-            "output": {"results_csv": str(result_path), "progress": str(progress_path)},
-        },
-        exit_code=ExitCode.PARTIAL if failures else ExitCode.OK,
-        output_dir=str(outdir),
-        resolved_settings=settings,
-    )
+        ordered = [results[cid] for cid in ids if cid in results]
+        result_path = outdir / DOCK_RESULT_FILENAME
+        write_dock_results(result_path, ordered, smiles_by_id=smiles_by_id)
+        failures = [
+            {
+                "id": o.compound_id,
+                "smiles": smiles_by_id[o.compound_id],
+                "reason": o.failure_reason or "engine_failed",
+                "detail": o.error or "",
+            }
+            for o in ordered
+            if not o.ok
+        ]
+        reference_info = None
+        if reference is not None:
+            reference_info = {
+                **reference.to_dict(),
+                "min_core_atoms": min_core_atoms,
+                "n_dropped_by_core": sum(
+                    o.failure_reason == REASON_NO_COMMON_CORE for o in ordered
+                ),
+            }
+            if mapping is not None:
+                reference_info["n_core_atom_mapping"] = len(mapping)
+        return CommandResult(
+            payload={
+                "engine": engine_name,
+                "engine_settings": engine_settings or None,
+                "reference": reference_info,
+                "receptor": receptor.to_dict(),
+                "box": box.to_dict(),
+                "n_input": len(ids),
+                "n_docked": sum(o.ok for o in ordered),
+                "n_failed": len(failures),
+                "n_resumed": n_resumed,
+                "n_unprocessed": len(ids) - len(ordered),
+                "failure_rate_exceeded": limit.final_exceeded(),
+                "summary": summarize(ordered),
+                "failed": failures,
+                "output": {"results_csv": str(result_path), "progress": str(progress_path)},
+            },
+            exit_code=ExitCode.PARTIAL if failures else ExitCode.OK,
+            output_dir=str(outdir),
+            resolved_settings=settings,
+        )
 
 
 class _LigandInputs:

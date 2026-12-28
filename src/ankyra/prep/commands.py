@@ -20,6 +20,7 @@ from ankyra.errors import AnkyraError, ErrorCode, ExitCode, UsageError
 from ankyra.io.atomic import atomic_write
 from ankyra.io.library import DEFAULT_ID_COLUMN, read_library
 from ankyra.logging_setup import get_logger
+from ankyra.manifest import RunStarted
 from ankyra.prep.cache import PrepCache
 from ankyra.prep.ligand import (
     DroppedCompound,
@@ -115,6 +116,7 @@ def run_prep_receptor(
     cache_dir: str | Path | None = None,
     force: bool = False,
     timeout_s: float = DEFAULT_TIMEOUT_S,
+    on_start: RunStarted | None = None,
     dry_run: bool = False,
 ) -> CommandResult:
     """受容体を変換する。"""
@@ -139,7 +141,13 @@ def run_prep_receptor(
             exit_code=ExitCode.OK,
         )
 
-    prepared = prepare_receptor(source, fmt=fmt, cache=cache, timeout_s=timeout_s, force=force)
+    def destination(directory: Path) -> None:
+        if on_start is not None:
+            on_start(directory, {"fmt": fmt, "use_cache": use_cache, "timeout_s": timeout_s})
+
+    prepared = prepare_receptor(
+        source, fmt=fmt, cache=cache, timeout_s=timeout_s, force=force, on_output=destination
+    )
     return CommandResult(
         payload={"receptor": prepared.to_dict(), "n_targets": 1},
         exit_code=ExitCode.OK,
@@ -169,6 +177,7 @@ def run_prep_ligands(
     seed: int | None = None,
     max_failure_rate: float = 1.0,
     failure_rate_min_samples: int = DEFAULT_FAILURE_RATE_MIN_SAMPLES,
+    on_start: RunStarted | None = None,
     dry_run: bool = False,
 ) -> CommandResult:
     """化合物リストを読み、エラー化合物を除いて、エンジンの入力形式で書き出す。
@@ -180,6 +189,7 @@ def run_prep_ligands(
         idcol: ID 列の列名。
         seed: 3次元座標生成のシード。指定すると結果が再現する（§4.4 項目9）。
         max_failure_rate: この割合を超えて失敗したら次の化合物を処理しない。
+        on_start: 出力先が決まった実行を記録する。
         failure_rate_min_samples: 失敗率を判定し始める件数。上限0なら初回失敗で停止。
         dry_run: 実行せずに予定を返す。
     """
@@ -216,6 +226,8 @@ def run_prep_ligands(
             exit_code=ExitCode.OK,
         )
 
+    if on_start is not None:
+        on_start(target, {"outdir": str(target), "max_failure_rate": max_failure_rate})
     failures: list[dict[str, str]] = []
     paths: dict[str, str] = {}
     sdf_path = target / "ligands.sdf"

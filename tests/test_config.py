@@ -12,6 +12,7 @@ import yaml
 from pydantic import ValidationError
 
 from ankyra.config import (
+    ARGUMENT_SCHEMAS,
     CommonOptions,
     build_settings,
     get_schema,
@@ -138,6 +139,20 @@ def test_build_settings_uses_defaults_without_config() -> None:
     assert settings.json_output is False
 
 
+def test_common_options_keeps_python_execution_settings() -> None:
+    values = {
+        "json_output": True,
+        "log_format": "json",
+        "seed": 42,
+        "dry_run": True,
+        "resume": True,
+        "max_failure_rate": 0.25,
+        "resultpath": "out",
+    }
+    settings = build_settings(CommonOptions, cli_values=values, config_path=None)
+    assert settings.model_dump() == values
+
+
 # --------------------------------------------------------------------------
 # 未知のキーを黙って無視しないこと（docs/engines.md §2.6(a) の教訓）
 # --------------------------------------------------------------------------
@@ -169,8 +184,6 @@ def test_settings_are_frozen() -> None:
 # JSON Schema
 # --------------------------------------------------------------------------
 def test_get_all_schemas() -> None:
-    from ankyra.config import ARGUMENT_SCHEMAS
-
     payload = get_schema()
     # 結果などのモデルに加えて、parser から生成する引数のスキーマも含む
     assert set(payload["schemas"]) == set(schema_registry()) | set(ARGUMENT_SCHEMAS)
@@ -178,11 +191,26 @@ def test_get_all_schemas() -> None:
     json.dumps(payload)
 
 
-def test_get_one_schema() -> None:
+def test_common_schema_matches_shared_command_arguments() -> None:
+    import io
+
+    from ankyra.cli import main
+
+    out = io.StringIO()
+    assert main(["schema"], stdout=out) == ExitCode.OK
+    schemas = json.loads(out.getvalue())["schemas"]
     schema = get_schema("common")
+    assert schema == schemas["common"]
     assert schema["type"] == "object"
-    assert "resultpath" in schema["properties"]
-    assert schema["properties"]["resultpath"]["description"]
+    assert schema["additionalProperties"] is False
+    fields = set(schema["properties"])
+    assert fields == {"json_output", "log_format", "seed"}
+    assert all(item["description"] for item in schema["properties"].values())
+    arguments = {name: set(schemas[name]["properties"]) for name in ARGUMENT_SCHEMAS}
+    assert fields == set.intersection(*arguments.values())
+    assert {"dry_run", "resultpath", "resume", "max_failure_rate"} <= arguments["dock_arguments"]
+    for name in ("prep_ligands_arguments", "dock_arguments", "al_arguments"):
+        assert {"max_failure_rate", "failure_rate_min_samples"} <= arguments[name]
 
 
 def test_doctor_schema_includes_computed_fields() -> None:

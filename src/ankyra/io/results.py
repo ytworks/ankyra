@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
@@ -218,6 +219,15 @@ def _record_to_outcome(record: dict[str, Any]) -> DockOutcome:
     )
 
 
+def _existing_progress(path: Path) -> UsageError:
+    return UsageError(
+        ErrorCode.CONFLICTING_ARGUMENTS,
+        f"出力先に既存の進捗がある（{path}）",
+        "--resume で再開するか、別の --resultpath を指定すること。"
+        "既存の進捗を初期化してよい場合のみ --force を指定すること",
+    )
+
+
 def check_progress_paths(*paths: Path, resume: bool, force: bool) -> None:
     """設定合成後、前処理や出力先の変更より前に呼ぶ。空の履歴も保護する。"""
     if resume and force:
@@ -229,18 +239,22 @@ def check_progress_paths(*paths: Path, resume: bool, force: bool) -> None:
     if not resume and not force:
         for path in paths:
             if path.exists() or path.is_symlink():
-                raise UsageError(
-                    ErrorCode.CONFLICTING_ARGUMENTS,
-                    f"出力先に既存の進捗がある（{path}）",
-                    "--resume で再開するか、別の --resultpath を指定すること。"
-                    "既存の進捗を初期化してよい場合のみ --force を指定すること",
-                )
+                raise _existing_progress(path)
 
 
-def reset_progress(path: str | Path) -> None:
-    """新規実行では、このコマンドの履歴だけを空のファイルと差し替える。"""
-    with atomic_write(path):
-        pass
+def reset_progress(path: str | Path, *, force: bool = False) -> os.stat_result | None:
+    """新規に排他作成したファイルだけ、作成元を確認できるよう情報を返す。"""
+    if force:
+        with atomic_write(path):
+            pass
+        return None
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with target.open("xb") as handle:
+            return os.fstat(handle.fileno())
+    except FileExistsError as exc:
+        raise _existing_progress(target) from exc
 
 
 def append_progress(

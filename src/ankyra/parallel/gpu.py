@@ -624,21 +624,20 @@ def run_batches(
     def stopped() -> bool:
         return stop_requested is not None and stop_requested()
 
-    def refill(target: int) -> None:
-        # 異なる区分ばかりが続いても、1バッチ分を超えて先読みしない。
+    def read_one() -> bool:
         if remaining_compounds is None:
-            return
-        for _ in range(target - sum(map(len, pending.values()))):
-            check_interrupt()
-            if not initial:
-                collect_ready()
-            if stopped():
-                break
-            item = next(remaining_compounds, None)
-            if item is None or stopped():
-                break
-            cid, path, size = item
-            enqueue((cid, path), size)
+            return False
+        check_interrupt()
+        if not initial:
+            collect_ready()
+        if stopped():
+            return False
+        item = next(remaining_compounds, None)
+        if item is None or stopped():
+            return False
+        cid, path, size = item
+        enqueue((cid, path), size)
+        return True
 
     def take_batch(gpu: int) -> _Batch | None:
         if stopped():
@@ -652,8 +651,7 @@ def run_batches(
                 retry = replace(retry, compounds=retry.compounds[:take])
             return retry
         # 先頭の1件で区分を決めてから、その GPU・区分の最新の件数を使う。
-        refill(1)
-        if not pending or stopped():
+        if not pending and not read_one():
             return None
 
         bucket = next(iter(pending))
@@ -676,10 +674,14 @@ def run_batches(
                 extra={"gpu": gpu, "batch_size": active.suggest(), "tuning_key": active.key},
             )
         target = active.suggest()
-        refill(target)
+        queue = pending[bucket]
+        # 対象区分だけで推奨件数を満たす。偏りがあれば、前回から残った別区分も
+        # 含め、未投入の合計が推奨件数の4倍に達したところで部分バッチを送る。
+        while len(queue) < target and sum(map(len, pending.values())) < 4 * target:
+            if not read_one():
+                break
         if stopped():
             return None
-        queue = pending[bucket]
         batch = [queue.popleft() for _ in range(min(target, len(queue)))]
         if not queue:
             del pending[bucket]

@@ -265,24 +265,32 @@ NumPy の `default_rng(7)` から 120 行 × 64 列の 0/1 を作り float32 に
 3.3.6 も「3分割ぶんの3モデルをアンサンブルとして保持する」であり、同じ形である。
 fold ごとに自分のパラメータと自分の早期終了点を持つ。
 
-以下の §4.2〜4.4 は別実装での復旧に関する知見である。ankyra は毎回新しい
-study を作り、途中の study や booster を読み戻さない。fold の学習が例外で
-終了した場合は理由を記録し、そのサイクルのモデル更新を見送る。
-前回の予測を保持し、`best_params` からの再学習や `model_dir` への保存は行わない。
+### 4.2 学習を見送ったサイクルの扱い
 
-### 4.2 `LightGBMTuner` は探索の途中で例外を投げることがある
+ankyra は fold ごとに新しい study を作り、`optuna_integration.lightgbm.train()`
+で探索する。途中の study や booster は読み戻さない。ADMETUS で報告された
+`AssertionError: Should not reach.` を含め、fold の学習中に例外が起きても
+別の方法で再学習しない。残りの fold は実行し、3モデルが揃わなければ
+そのサイクルのモデル更新を見送る。
 
-`AssertionError: Should not reach.` が逐次探索の内部から出ることがある。
-Tuner が諦めても計算全体を落としてはいけない。
+学習用に分割したデータが3件未満の場合も更新を見送る。0件の場合を含め、
+`cycles[].trained` は `false` になり、`training_failures` に理由を記録する。
+各化合物の `Predict` と `Confidence` は前回の値（初回は初期値）を保つ。
+計算結果と統計は出力し、次のサイクルに進む。
 
-### 4.3 復旧するときは `tuner.best_params` から取る
+3モデルが揃った場合だけ、そのリストを `lgbm_model_{i}.pkl` に保存し、
+`cycles[].outputs.model` にパスを載せる。未学習のサイクルではこのキーを省く。
+同じサイクルを再実行して未学習になった場合は、同じ番号の古いモデルを削除する。
+それ以前に完了したサイクルのモデルは保持する。
+
+### 4.3 ADMETUS での復旧事例
 
 Tuner は**各段の勝者を累積して** `best_params` に持つ。一方 study の
 `trial.params` には**その試行が変えた段の値しか入らない。**
 study から読むと最終段以外の選択が失われる。ADMETUS の実測では、
 `feature_fraction=0.6` を落として再構築した結果、検証誤差が 14.96% → 17.32% に悪化した。
 
-### 4.4 `model_dir` を渡さないと booster を受け取れないことがある
+### 4.4 過去の study を再開する場合の制約
 
 Tuner は最良試行の booster を、置き場所を与えないとメモリにしか持たない。
 中断して再開した study には記憶が無いので `get_best_booster()` が失敗する。
@@ -408,7 +416,8 @@ ADMETUS ではこれを間違えた結果、held-out の ROC-AUC が 0.5121 ま�
 
 ## 6. `train()` に渡す引数の決定
 
-3.3.6 に書かれていない引数は、原則として渡さない。例外は `optuna_seed` だけである。
+3.3.6 の学習方法を保ち、探索の再現性、時間制限、試行回数の集計と表示に
+関わる引数を以下のように設定する。
 
 > **再現性について先に読むこと。** この表の「渡す/渡さない」は現在の実装どおりだが、
 > **`optuna_seed` を渡しても Tuner は決定的にならない**（§3.8 で実測）。
@@ -423,7 +432,7 @@ ADMETUS ではこれを間違えた結果、held-out の ROC-AUC が 0.5121 ま�
 | `num_boost_round` | 渡さない | `train()` の既定 1000 に任せる |
 | `optuna_callbacks` | 渡さない | study を渡せば試行回数は読めるので不要 |
 | `show_progress_bar` | **`False` を渡す** | 進捗バーは出さないという規約（PLAN.md 6.2）。既定が `True` なので明示的に止める必要がある |
-| `model_dir` | **渡さない**（段階7で確定） | §4.4 の失敗（`get_best_booster()` が booster を返せない）を避けるためだが、中間ファイルの置き場所が増える。まず渡さずに安定するかを確かめ、失敗したらそのときに相談する |
+| `model_dir` | **渡さない** | fold ごとに新しい study で探索するので、過去の study から booster を読み戻す必要がない（§4.4） |
 
 params 側で必ず設定するもの（判断13。いずれも予測をビット単位で変えないことを実測済み）:
 `max_bin: 2`、`deterministic: True`、`force_row_wise: True`、`seed`。

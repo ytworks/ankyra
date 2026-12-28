@@ -123,8 +123,8 @@ class DockRequest:
     seed: int | None = None
     heavy_atoms_by_id: dict[str, int] = field(default_factory=dict)
     stop_requested: Callable[[], bool] | None = None
-    #: 失敗率を監視する dock では、準備済みの先頭に続く分を空き枠に応じて読む。
-    #: 親でのみ消費する (ID, ファイル, 重原子数) の列。通常の一覧・AL では None。
+    #: 失敗率を監視する dock と al は、準備済みの先頭に続く分を空き枠に応じて読む。
+    #: 親でのみ消費する (ID, ファイル, 重原子数) の列。上限 1.0 では None。
     remaining_compounds: Iterator[tuple[str, Path, int | None]] | None = None
 
     def __len__(self) -> int:

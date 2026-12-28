@@ -23,6 +23,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
@@ -204,6 +205,7 @@ def prepare_receptor(
     timeout_s: float = DEFAULT_TIMEOUT_S,
     force: bool = False,
     private_outdir: Path | None = None,
+    on_output: Callable[[Path], None] | None = None,
 ) -> PreparedReceptor:
     """受容体を ``fmt`` の形式にして返す。キャッシュがあれば使い回す。
 
@@ -213,6 +215,7 @@ def prepare_receptor(
         cache: 使うキャッシュ。``None`` なら毎回変換する。
         timeout_s: 外部コマンドを待つ上限。既定は1時間（判断14）。
         force: キャッシュを無視して作り直す。
+        on_output: 変換を始める前に確定した保存先を呼び出し元へ通知する。
         private_outdir: キャッシュを使わないときの保存先。``None`` なら入力の隣
             （このとき既存ファイルは `force` が無ければ上書きしない）。
             **呼ぶ側が所有しているディレクトリだけを渡すこと。** ここに渡した
@@ -277,6 +280,8 @@ def prepare_receptor(
                 from_cache=True,
             )
 
+    if on_output is not None:
+        on_output(entry.directory if entry is not None else (private_outdir or source.parent))
     with tempfile.TemporaryDirectory(prefix="ankyra-receptor-") as work:
         workdir = Path(work)
         produced = _convert(source, workdir, fmt, tool, executable, timeout_s=timeout_s)

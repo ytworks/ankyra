@@ -208,12 +208,14 @@ def _invalid_constant(value: str) -> None:
     raise ValueError(f"JSON の数値として無効な値: {value}")
 
 
-def _validate_numbers(payload: dict[str, Any]) -> None:
-    """dry-run でも、特徴量の計算やグローバル乱数の復元前に数値を検証する。"""
+def _validate_values(payload: dict[str, Any]) -> None:
+    """dry-run でも、特徴量の計算やグローバル乱数の復元前に ID と数値を検証する。"""
     for name in ("cycle", "n_initial_library", "n_restart"):
         _count(payload[name])
     for group in ("docked", "undocked"):
         for record in payload[group]:
+            if not isinstance(record["ID"], str) or not record["ID"]:
+                raise ValueError("化合物の ID が不正である")
             for key in ("Docking", "Predict", "Confidence"):
                 _number(record[key])
     for row in payload["chart_rows"]:
@@ -297,11 +299,11 @@ def read_checkpoint(
         )
 
     try:
-        _validate_numbers(payload)
+        _validate_values(payload)
     except (KeyError, TypeError, ValueError, OverflowError) as error:
         raise UsageError(
             ErrorCode.RESUME_CONFIG_MISMATCH,
-            f"状態ファイルの数値が不正である: {target}（{error}）",
+            f"状態ファイルの値が不正である: {target}（{error}）",
             "前回の状態ファイルを復元するか、新しい --resultpath で実行すること",
         ) from error
     return payload

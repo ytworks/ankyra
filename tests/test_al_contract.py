@@ -532,6 +532,9 @@ def test_al_result_schema_declares_engine_settings() -> None:
         "engine": "vina",
         "engine_settings": {"engine": "vina", "seed_is_auto": False},
         "n_cycles": 1,
+        "failure_rate_exceeded": False,
+        "stopped_cycle": None,
+        "n_unprocessed": 0,
         "n_docked": 1,
         "n_scored": 1,
         "n_failed": 0,
@@ -565,7 +568,9 @@ def test_engine_is_not_started_when_every_compound_is_dropped(
     monkeypatch.chdir(tmp_path)
     # 禁止元素だけのリスト（前処理で全件落ちる）
     library = write_library(tmp_path / "lib.csv", [("A", "[Zn+2]")])
-    code, stdout = run(al_argv(library, tmp_path / "out", sample_num="1", max_iter="1"))
+    argv = al_argv(library, tmp_path / "out", sample_num="1", max_iter="1")
+    argv[argv.index("--pdb") + 1] = str(FIXTURES / "receptor.prepared.pdbqt")
+    code, stdout = run(argv)
     payload = json.loads(stdout)
     assert code == ExitCode.PARTIAL
     assert payload["n_scored"] == 0

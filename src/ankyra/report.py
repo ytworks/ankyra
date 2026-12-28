@@ -4,7 +4,7 @@
 |---|---|
 | ``docked_library_iter_{i}.csv`` | 計算済み化合物の一覧（``FP`` 列は落とす） |
 | ``predicted_list.csv`` | 未計算化合物の一覧（``FP`` 列は落とす）。毎サイクル上書き |
-| ``lgbm_model_{i}.pkl`` | 3モデルのリスト |
+| ``lgbm_model_{i}.pkl`` | 学習に成功したサイクルの3モデルのリスト |
 | ``model_result_{i}.txt`` | 学習データと検証データに対する相関係数・R2・誤差・スコアの最大最小・件数 |
 | ``chart_{i}.csv`` | サイクルごとの四分位点・相関係数・件数の累積表 |
 | ``activelearning.log`` | ログ |

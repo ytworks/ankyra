@@ -31,7 +31,7 @@ from ankyra.al.loop import (
     run_active_learning,
     run_cycle,
 )
-from ankyra.al.model import EnsembleSurrogate
+from ankyra.al.model import EnsembleSurrogate, OptunaLGBMFoldTrainer
 from ankyra.report import CHART_HEADER
 from fakes import (
     FakeFoldTrainer,
@@ -388,11 +388,62 @@ def test_model_result_keeps_the_mislabelled_rmse(tmp_path: Path) -> None:
 def test_model_pickle_is_a_list_of_three(tmp_path: Path) -> None:
     """``pickle`` で3モデルのリストをそのまま保存する。"""
     state = ALState(undocked=pool(30))
-    run(state, make_deps(), tmp_path, cycles=1, sample_num=20)
-    loaded = pickle.loads((tmp_path / "lgbm_model_1.pkl").read_bytes())
+    report = run(state, make_deps(), tmp_path, cycles=1, sample_num=20)[0]
+    path = tmp_path / "lgbm_model_1.pkl"
+    assert report.trained and report.outputs["model"] == str(path)
+    loaded = pickle.loads(path.read_bytes())
     assert isinstance(loaded, list)
     assert len(loaded) == 3
     assert all(hasattr(model, "predict") for model in loaded)
+
+
+def test_failed_fold_keeps_previous_predictions_and_drops_stale_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """中断したサイクルを再実行して1分割だけ失敗しても、前のモデルは残す。"""
+    import lightgbm as lgb
+    import optuna_integration.lightgbm as tuner_lgb
+
+    state = ALState(undocked=pool(20))
+    deps = make_deps()
+    run(state, deps, tmp_path, sample_num=10)
+    previous = tmp_path / "lgbm_model_1.pkl"
+    saved = previous.read_bytes()
+    stale = tmp_path / "lgbm_model_2.pkl"
+    stale.symlink_to(previous)
+    predictions = {c["ID"]: (c["Predict"], c["Confidence"]) for c in state.docked + state.undocked}
+
+    calls = 0
+
+    def fail_second_fold(*args: Any, **kwargs: Any) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise AssertionError("Should not reach.")
+        return object()
+
+    monkeypatch.setattr(tuner_lgb, "train", fail_second_fold)
+    monkeypatch.setattr(lgb, "train", lambda *a, **kw: pytest.fail("通常の学習に切り替えた"))
+    deps.surrogate_factory = lambda: EnsembleSurrogate(trainer=OptunaLGBMFoldTrainer(seed=42))
+    report = run(state, deps, tmp_path, cycles=2, sample_num=10)[0]
+    assert calls == 3
+    assert report.cycle == 2 and not report.trained
+    assert report.training_failures == ["fold 1: AssertionError: Should not reach."]
+    assert "model" not in report.outputs
+    assert not stale.exists() and not stale.is_symlink()
+    assert previous.read_bytes() == saved
+    assert {c["ID"]: (c["Predict"], c["Confidence"]) for c in state.docked} == predictions
+    assert deps.trace == list(CYCLE_STEPS)
+
+
+def test_too_few_training_rows_remove_only_the_current_model(tmp_path: Path) -> None:
+    stale = tmp_path / "lgbm_model_1.pkl"
+    stale.write_bytes(b"stale")
+    report = run(ALState(undocked=pool(2)), make_deps(), tmp_path)[0]
+    assert not report.trained and report.training_failures
+    assert "model" not in report.outputs
+    assert not stale.exists()
+    assert Path(report.outputs["model_result"]).is_file()
 
 
 def test_nan_docking_is_excluded_from_statistics(tmp_path: Path) -> None:

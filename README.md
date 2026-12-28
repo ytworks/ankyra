@@ -204,14 +204,21 @@ Options shared by most commands:
 | `--dry-run` | Show the resolved settings, the planned commands and an estimate without running anything |
 | `--resume` | (`dock`, `al`) Skip work that is already finished in the output directory |
 
-`dock` and `prep ligands` check `--max-failure-rate` (default 1.0) after
+`dock`, `al` and `prep ligands` check `--max-failure-rate` (default 1.0) after
 `--failure-rate-min-samples` newly completed compounds (default 20). A limit of 0 stops
 on the first failure. When the rate exceeds the limit, Ankyra stops submitting work,
 collects in-flight results and exits with code 3. The JSON fields `failure_rate_exceeded`
 and `n_unprocessed` also cover runs shorter than the minimum sample count.
 
+`al` counts new results across cycles, including failures after selection. It excludes
+reused results and rows rejected before selection. If `stopped_cycle` is set,
+`n_unprocessed` counts unfinished compounds in that cycle. Run with `--resume` to
+reuse completed results and finish the cycle before training. You can change both limits.
+
 If `dock` or `al` finds existing progress, it exits with code 2. Use `--resume` to continue,
 choose a new output directory, or explicitly reset that command’s progress with `--force`.
+Only one run can write to the same output directory at a time. If a fresh run exits
+with code 4 before recording any results, fix the environment and retry the same command.
 Use `dock --resume --dry-run` to check the remaining count without changing any files.
 With a raw PDB, counts are provisional until the real run verifies the converted receptor.
 
@@ -252,7 +259,7 @@ The full reference, including every `al` option, is in [docs/cli.md](docs/cli.md
 |---|---|
 | `docked_library_iter_{i}.csv` | Compounds docked so far |
 | `predicted_list.csv` | Compounds not docked yet, with their predictions. Overwritten every cycle |
-| `lgbm_model_{i}.pkl` | A list of the three models of cycle *i* |
+| `lgbm_model_{i}.pkl` | The three models for cycle *i*, only when training succeeds |
 | `model_result_{i}.txt` | Correlation, R², error, score range and counts |
 | `chart_{i}.csv` | Cumulative table with quartiles, correlation and counts per cycle |
 | `activelearning.log` | Log |
@@ -296,7 +303,12 @@ and a `detail`.
 `common`, `box`, `doctor`, `run_manifest`, `dock_result`, `al_result`, `prep_receptor_result`,
 `prep_ligands_result`, `dry_run_result`, and `<command>_arguments` for each command. The argument
 schemas are generated from the actual parser, and a test checks that they match. Result schemas allow
-extra keys, so new output fields do not break callers.
+extra keys, so new output fields do not break callers. The `common` schema lists only
+`json_output`, `log_format` and `seed`. Check each command's argument schema for other options.
+
+After the output directory is resolved, an execution error such as a failed conversion is
+recorded in `run_manifest.failed.json`. This preserves the previous `run_manifest.json`.
+Input validation errors and dry runs leave both files untouched.
 
 **What actually ran.** `engine_settings` in the result holds the resolved engine settings: the
 number of Vina workers really started, the GPU numbers really used, the batch sizes, and whether
@@ -351,6 +363,8 @@ A few behaviours worth knowing:
 
 - If a cycle has too few docked compounds for LightGBM, the loop does not stop. That cycle is
   marked `"trained": false` in `cycles[]` and the previous predictions are kept.
+  The cycle reports a reason in `training_failures`, omits `outputs.model` and leaves no model
+  file for that cycle.
 - `--resume` requires `al_state.json`, saved before the first selection and after each completed
   cycle. You can increase `--max-iter`. Missing state or incompatible settings cause exit code 2.
   To resume an older file format, use the previous version or start a fresh run in a new directory.

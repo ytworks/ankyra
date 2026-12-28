@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from ankyra.al import rng
@@ -71,6 +72,10 @@ DockFunction = Callable[[Sequence[Compound]], dict[str, float]]
 
 #: 予測モデルを作る関数。毎サイクル新しく作る（毎サイクル学習し直すため）。
 SurrogateFactory = Callable[[], EnsembleSurrogate]
+
+
+class CycleStopped(Exception):
+    """前処理・ドッキングの途中停止。未確定分は学習や状態保存に進めない。"""
 
 
 @dataclass
@@ -168,7 +173,6 @@ def run_cycle(
             partition.n_dropped + len(partition.library),
             extra={"n_dropped": partition.n_dropped},
         )
-    state.undocked = partition.base
 
     # ---- 2. ドッキング計算 --------------------------------------------
     deps.trace.append(CYCLE_STEPS[1])
@@ -176,6 +180,8 @@ def run_cycle(
 
     # ---- 3. 計算済み化合物に追加 --------------------------------------
     deps.trace.append(CYCLE_STEPS[2])
+    # 停止した場合は選択前の一覧を残し、確定分だけを進捗から集計する。
+    state.undocked = partition.base
     for compound in partition.library:
         compound["Docking"] = float(scores.get(compound["ID"], float("nan")))
     state.docked.extend(partition.library)
@@ -196,6 +202,10 @@ def run_cycle(
             stack_fingerprints(train_set),
             np.array([c["Docking"] for c in train_set], dtype=np.float64),
         )
+    else:
+        reason = "スコアの範囲内にある学習データが 0 件のため、学習を見送った"
+        surrogate.failures.append(reason)
+        log.warning(reason, extra={"cycle": cycle, "n_rows": 0})
 
     # ---- 5. 未計算化合物の予測を更新 ----------------------------------
     deps.trace.append(CYCLE_STEPS[4])
@@ -225,7 +235,11 @@ def run_cycle(
     # ---- 9. モデルの保存 ----------------------------------------------
     deps.trace.append(CYCLE_STEPS[8])
     model_path = output_path(resultpath, MODEL_PICKLE_TEMPLATE, cycle)
-    surrogate.save(model_path)
+    if trained:
+        surrogate.save(model_path)
+    else:
+        # 上書き実行や中断したサイクルの再実行で、同じ番号の古いモデルを残さない。
+        Path(model_path).unlink(missing_ok=True)
 
     # ---- 10. 学習結果の詳細出力 ---------------------------------------
     deps.trace.append(CYCLE_STEPS[9])
@@ -254,7 +268,7 @@ def run_cycle(
         n_docked_now=len(partition.library),
         n_trained_on=len(train_set),
         trained=trained,
-        training_failures=list(getattr(surrogate, "failures", [])),
+        training_failures=list(surrogate.failures),
         # 探索が打ち切られた可能性と fold ごとの試行数を**結果に残す**。
         # ログだけでは、標準出力の JSON しか読まない呼び出し側が
         # 「この数値が再現する条件で出たのか」を判断できない（docs/cli.md §3）。
@@ -266,7 +280,7 @@ def run_cycle(
             "docked_library": docked_path,
             "predicted_list": predicted_path,
             "chart": chart_path,
-            "model": model_path,
+            **({"model": model_path} if trained else {}),
             "model_result": result_path,
         },
     )
@@ -344,15 +358,18 @@ def run_active_learning(
         if not state.undocked:
             log.info("未計算の化合物が無くなったのでサイクル %d で止める", cycle)
             break
-        report = run_cycle(
-            state,
-            deps,
-            cycle=cycle,
-            sample_num=sample_num,
-            min_score_cutoff=min_score_cutoff,
-            max_score_cutoff=max_score_cutoff,
-            resultpath=resultpath,
-        )
+        try:
+            report = run_cycle(
+                state,
+                deps,
+                cycle=cycle,
+                sample_num=sample_num,
+                min_score_cutoff=min_score_cutoff,
+                max_score_cutoff=max_score_cutoff,
+                resultpath=resultpath,
+            )
+        except CycleStopped:
+            break
         reports.append(report)
         if on_cycle_end is not None:
             on_cycle_end(state, report)

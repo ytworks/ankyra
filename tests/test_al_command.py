@@ -11,8 +11,10 @@ from pathlib import Path
 import pytest
 
 from ankyra.al.arguments import AL_ARGUMENTS, AL_DEFAULTS, resolve_al_values
+from ankyra.al.library import read_groups
 from ankyra.cli import build_parser, main
 from ankyra.errors import ExitCode
+from ankyra.schemas import AlResult
 
 FIXTURES = Path(__file__).parent / "fixtures"
 RECEPTOR = FIXTURES / "receptor.pdb"
@@ -346,6 +348,80 @@ def test_restart_path_loads_docked_compounds(tmp_path: Path) -> None:
     assert json.loads(stdout)["n_restart"] == 2
 
 
+def test_mapping_accepts_ids_unique_to_restart_without_changing_row_order(tmp_path: Path) -> None:
+    main_csv = tmp_path / "main.csv"
+    main_csv.write_text("ID,SMILES\nB,CCO\nA,CCN\n")
+    initial = tmp_path / "initial.csv"
+    initial.write_text("ID,SMILES\nA,CCN\nI,CCC\n")
+    restart = tmp_path / "restart.csv"
+    restart.write_text("ID,SMILES,Docking\nR,CO,-5\nB,CCO,-7\nI,CCC,-6\n")
+    groups = read_groups(str(main_csv), str(initial), str(restart), idcol="ID")
+    assert groups.mapping_ids(by_id=True) == ["B", "A", "I", "R"]
+    assert groups.mapping_ids(by_id=False) == ["B", "A"]
+
+    mapping = tmp_path / "mapping.json"
+    mapping.write_text('{"R":{"0":1}}')
+    argv = [
+        "al",
+        "--libpath",
+        str(main_csv),
+        "--initial-libpath",
+        str(initial),
+        "--restart-path",
+        str(restart),
+        "--sf-name",
+        "unidock2",
+        "--core-atom-mapping",
+        str(mapping),
+        "--template-sdf",
+        str(FIXTURES / "reference.sdf"),
+        "--pdb",
+        str(RECEPTOR),
+        "--boxfile",
+        str(BOXFILE),
+        "--resultpath",
+        str(tmp_path / "out"),
+        "--dry-run",
+        "--json",
+    ]
+    code, stdout = run(argv)
+    assert code == ExitCode.OK
+    payload = json.loads(stdout)
+    assert payload["n_restart"] == 3 and payload["n_targets"] == 1
+    mapping.write_text('{"unknown":{"0":1}}')
+    assert run(argv)[0] == ExitCode.USAGE
+
+
+def test_empty_training_set_reports_reason_without_model(tmp_path: Path) -> None:
+    lib = tmp_path / "empty-training.csv"
+    lib.write_text("ID,SMILES\nA,[Zn+2]\n")
+    out = tmp_path / "out"
+    model = out / "lgbm_model_1.pkl"
+    argv = [
+        "al",
+        "--libpath",
+        str(lib),
+        "--pdb",
+        str(RECEPTOR),
+        "--boxfile",
+        str(BOXFILE),
+        "--resultpath",
+        str(out),
+        "--json",
+    ]
+    for extra in ([], ["--force"]):
+        if extra:
+            model.write_bytes(b"stale")
+        code, stdout = run([*argv, *extra])
+        assert code == ExitCode.PARTIAL
+        cycle = AlResult.model_validate(json.loads(stdout)).cycles[0]
+        assert not cycle.trained and cycle.n_trained_on == 0
+        assert "0 件" in cycle.training_failures[0]
+        assert "model" not in cycle.outputs
+        assert not model.exists()
+        assert Path(cycle.outputs["model_result"]).is_file()
+
+
 # --------------------------------------------------------------------------
 # 通し実行（実際の Vina と実際の予測モデル）
 # --------------------------------------------------------------------------
@@ -535,6 +611,8 @@ def test_training_failure_does_not_abort_the_run(
     first = payload["cycles"][0]
     assert first["trained"] is False
     assert first["training_failures"], "失敗の理由が記録されていない"
-    # それでも出力は揃う
+    assert "model" not in first["outputs"]
+    assert not (outdir / "lgbm_model_1.pkl").exists()
+    # 未学習でも計算結果と統計は出力する
     assert (outdir / "docked_library_iter_1.csv").is_file()
     assert (outdir / "model_result_1.txt").is_file()

@@ -116,6 +116,86 @@ def test_gpu_uses_current_suggestion_across_the_entire_input(
     assert cache.exists() == restored
 
 
+@pytest.mark.parametrize("sizes", [(12, 55), (12, 24, 42, 55)])
+def test_mixed_stream_grows_each_bucket_independently(
+    tmp_path: Path,
+    devices: None,
+    monkeypatch: pytest.MonkeyPatch,
+    sizes: tuple[int, ...],
+) -> None:
+    batches: dict[int, list[int]] = {size: [] for size in sizes}
+    atoms = sizes * 76
+
+    def dock(batch: list[tuple[str, Path]], **kwargs: Any) -> list[DockOutcome]:
+        (size,) = {atoms[int(cid)] for cid, _ in batch}
+        batches[size].append(len(batch))
+        return [DockOutcome(cid, -1.0) for cid, _ in batch]
+
+    monkeypatch.setattr(unidock2, "dock_batch", dock)
+    engine = MultiGpuUniDock2Engine(gpus=[0], use_cache=False)
+    inputs = ((str(i), tmp_path / f"{i}.sdf", size) for i, size in enumerate(atoms))
+    outcomes = engine.dock(_request(tmp_path, inputs))
+    assert batches == {size: [16, 24, 36] for size in sizes}
+    assert [item.compound_id for item in outcomes] == [str(i) for i in range(len(atoms))]
+
+
+@pytest.mark.parametrize("extra", [None, 8])
+def test_mixed_stream_uses_each_restored_size_and_keeps_the_tail(
+    tmp_path: Path,
+    devices: None,
+    monkeypatch: pytest.MonkeyPatch,
+    extra: int | None,
+) -> None:
+    cache = {"Test|98304|balance|small|0.6.3": 48}
+    if extra is not None:
+        cache["Test|98304|balance|extra|0.6.3"] = extra
+    (tmp_path / "batch_tuning.json").write_text(json.dumps(cache))
+    batches: dict[int, list[int]] = {12: [], 55: []}
+    atoms = (12, 55) * 120
+
+    def dock(batch: list[tuple[str, Path]], **kwargs: Any) -> list[DockOutcome]:
+        (size,) = {atoms[int(cid)] for cid, _ in batch}
+        batches[size].append(len(batch))
+        return [DockOutcome(cid, -1.0) for cid, _ in batch]
+
+    monkeypatch.setattr(unidock2, "dock_batch", dock)
+    engine = MultiGpuUniDock2Engine(gpus=[0], cache_dir=tmp_path)
+    inputs = ((str(i), tmp_path / f"{i}.sdf", size) for i, size in enumerate(atoms))
+    outcomes = engine.dock(_request(tmp_path, inputs))
+    assert batches[12] == [48, 72]
+    assert batches[55][:2] == ([8, 12] if extra else [16, 24])
+    assert sum(batches[55]) == 120
+    assert [item.compound_id for item in outcomes] == [str(i) for i in range(len(atoms))]
+
+
+def test_skewed_stream_bounds_pending_including_previous_lookahead(
+    tmp_path: Path,
+    devices: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    atoms = [12] + [55] * 14 + [24] + [55] * 48
+    read = 0
+    batches: list[tuple[int, int, int]] = []
+
+    def inputs() -> Iterator[tuple[str, Path, int | None]]:
+        nonlocal read
+        for i, size in enumerate(atoms):
+            read += 1
+            yield str(i), tmp_path / f"{i}.sdf", size
+
+    def dock(batch: list[tuple[str, Path]], **kwargs: Any) -> list[DockOutcome]:
+        (size,) = {atoms[int(cid)] for cid, _ in batch}
+        batches.append((size, len(batch), read))
+        return [DockOutcome(cid, -1.0) for cid, _ in batch]
+
+    monkeypatch.setattr(unidock2, "dock_batch", dock)
+    engine = MultiGpuUniDock2Engine(gpus=[0], batch_size=4, use_cache=False)
+    outcomes = engine.dock(_request(tmp_path, inputs()))
+    # 16 件から 1 件と 4 件を投入済み。3 回目の先読みは空いた 5 件分だけ。
+    assert batches[:3] == [(12, 1, 16), (55, 4, 16), (24, 1, 21)]
+    assert [item.compound_id for item in outcomes] == [str(i) for i in range(len(atoms))]
+
+
 def test_gpu_stream_partitions_sizes_without_blocking_other_devices(
     tmp_path: Path,
     devices: None,
@@ -127,7 +207,8 @@ def test_gpu_stream_partitions_sizes_without_blocking_other_devices(
 
     def inputs() -> Iterator[tuple[str, Path, int | None]]:
         for i in range(40):
-            assert i - len(completed) < 8
+            # 他方の GPU の 4 件と、交互の入力から 4 件を集めるまでの最大 7 件。
+            assert i - len(completed) < 11
             yield str(i), tmp_path / f"{i}.sdf", 12 if i % 2 == 0 else 55
 
     def dock(
@@ -147,7 +228,8 @@ def test_gpu_stream_partitions_sizes_without_blocking_other_devices(
         _request(tmp_path, inputs(), lambda: False), on_progress=completed.append
     )
     assert engine.used_gpus == [0, 1]
-    assert batches[0][0] == ["0", "2"] and "1" in batches[1][0]
+    assert batches[0][0] == ["0", "2", "4", "6"]
+    assert batches[1][0] == ["1", "3", "5", "7"]
     assert len(completed) == 40
     assert [item.compound_id for item in outcomes] == [str(i) for i in range(40)]
 
@@ -177,17 +259,19 @@ def test_gpu_rechecks_stop_before_submitting_a_prefetched_batch(
     assert [item.compound_id for item in outcomes] == called == ["0", "1"]
 
 
+@pytest.mark.parametrize("stride", [1, 2])
 def test_gpu_stops_refill_and_oom_retries_after_limit(
     tmp_path: Path,
     devices: None,
     monkeypatch: pytest.MonkeyPatch,
+    stride: int,
 ) -> None:
     recorded: list[DockOutcome] = []
     batches: list[int] = []
 
     def inputs() -> Iterator[tuple[str, Path, int | None]]:
-        for i in range(4):
-            yield str(i), tmp_path / f"{i}.sdf", 12
+        for i in range(3 * stride + 1):
+            yield str(i), tmp_path / f"{i}.sdf", 12 if i % stride == 0 else 55
         pytest.fail("停止後の入力を前処理した")
 
     def dock(batch: list[tuple[str, Path]], **kwargs: Any) -> list[DockOutcome]:
@@ -201,19 +285,22 @@ def test_gpu_stops_refill_and_oom_retries_after_limit(
         _request(tmp_path, inputs(), lambda: bool(recorded)), on_progress=recorded.append
     )
     assert batches == [4, 2]
-    assert outcomes == recorded and [item.compound_id for item in outcomes] == ["0", "1"]
+    assert outcomes == recorded and [item.compound_id for item in outcomes] == ["0", str(stride)]
 
 
+@pytest.mark.parametrize("count", [1, 20])
 def test_no_gpu_recorded_if_initial_prefetch_triggers_stop(
     tmp_path: Path,
     devices: None,
     monkeypatch: pytest.MonkeyPatch,
+    count: int,
 ) -> None:
     stopped = False
 
     def inputs() -> Iterator[tuple[str, Path, int | None]]:
         nonlocal stopped
-        yield "a", tmp_path / "a.sdf", 12
+        for i in range(count):
+            yield str(i), tmp_path / f"{i}.sdf", 12 if i % 2 == 0 else 55
         stopped = True
         # 次の化合物が前処理で落ちた場合、後続を生成せず終了する。
 

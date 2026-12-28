@@ -612,6 +612,55 @@ def test_real_docking_on_two_gpus(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert all(o.ok for o in outcomes), [o.error for o in outcomes]
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not (has_unidock2 and has_gpu), reason="unidock2 か GPU が無い")
+def test_real_al_resumes_second_cycle_after_selection_failure(tmp_path: Path) -> None:
+    from ankyra.al.commands import run_al
+    from ankyra.errors import ExitCode
+    from ankyra.schemas import AlResult
+
+    # seed 42 で初回は A、B。学習対象を空にして、次の選択順を固定する。
+    lib = tmp_path / "lib.csv"
+    lib.write_text("ID,SMILES\nA,CCO\nB,c1ccccc1\nC,CCN\nD,[Zn+2]\n")
+    out = tmp_path / "result"
+
+    def run(resume: bool) -> AlResult:
+        result = run_al(
+            libpath=str(lib),
+            pdb=str(FIXTURES / "receptor.pdb"),
+            boxfile=str(FIXTURES / "box.csv"),
+            resultpath=str(out),
+            cache_dir=str(tmp_path / "cache"),
+            sf_name="unidock2",
+            gpus="1",
+            seed=42,
+            sample_num=2,
+            max_iter=2,
+            n_repeat=16,
+            max_score_cutoff=-100,
+            min_score_cutoff=-200,
+            max_failure_rate=0,
+            resume=resume,
+        )
+        assert result.exit_code == ExitCode.PARTIAL
+        return AlResult.model_validate(result.payload)
+
+    stopped = run(False)
+    assert stopped.stopped_cycle == 2 and stopped.n_unprocessed == 1
+    assert stopped.n_scored == 2 and stopped.failed[0].id == "D"
+    history = out / "docking_progress.jsonl"
+    before = history.read_bytes()
+    assert len(before.splitlines()) == 3
+    resumed = run(True)
+    assert resumed.resumed_from_cycle == 1 and resumed.stopped_cycle is None
+    assert resumed.n_scored == 3 and resumed.n_failed == 1
+    assert not resumed.failure_rate_exceeded and resumed.n_undocked == 0
+    assert history.read_bytes().startswith(before)
+    assert sorted(json.loads(line)["id"] for line in history.read_bytes().splitlines()) == list(
+        "ABCD"
+    )
+
+
 def test_build_config_uses_absolute_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """設定に入れるパスは絶対パスにする。
 
