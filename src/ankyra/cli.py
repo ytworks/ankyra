@@ -434,6 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_al_arguments(al)
     _add_engine_arguments(al)
+    _add_failure_arguments(al)
     al.add_argument(
         "--dry-run",
         "--dry_run",
@@ -534,6 +535,8 @@ def _handle_al(args: argparse.Namespace, stdout: IO[str]) -> ExitCode:
         **values,
         seed=args.seed,
         **_engine_arguments(args),
+        max_failure_rate=(args.max_failure_rate if args.max_failure_rate is not None else 1.0),
+        failure_rate_min_samples=args.failure_rate_min_samples,
         log_format=getattr(args, "log_format", None) or "text",
         quiet=bool(getattr(args, "json_output", False)),
         on_start=_remember_run(args),
@@ -680,6 +683,12 @@ def _write_result(result: Any, args: argparse.Namespace, stdout: IO[str]) -> Non
         stdout.write(f"{receptor['format']}: {receptor['path']}（{receptor['tool']}）\n")
     if "n_cycles" in payload:
         stdout.write(f"サイクル数: {payload['n_cycles']}\n")
+        if payload.get("stopped_cycle") is not None:
+            stdout.write(
+                f"失敗率の上限を超え、サイクル{payload['stopped_cycle']}を中断しました"
+                f"（このサイクルの未処理 {payload['n_unprocessed']} 件）。"
+                "--resume で再開できます。\n"
+            )
         for cycle in payload.get("cycles", []):
             stdout.write(
                 f"  サイクル{cycle['cycle']}: 計算 {cycle['n_docked_now']} 件 "

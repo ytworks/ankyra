@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final
@@ -53,6 +53,7 @@ from ankyra.prep.ligand import (
     write_sdf_files,
 )
 from ankyra.prep.receptor import ReceptorFormat, prepare_receptor
+from ankyra.prep.template import ReferenceMolecule
 
 log = get_logger("dock")
 
@@ -81,6 +82,86 @@ def merge_engine_settings(settings_sink: dict[str, Any], settings: dict[str, Any
         if "initial_batch_size" in settings_sink:
             settings["initial_batch_size"] = settings_sink["initial_batch_size"]
     settings_sink.update(settings)
+
+
+def dispatch_ligands(
+    ligands: Iterable[PreparedLigand],
+    *,
+    engine_name: EngineName,
+    receptor: Path,
+    box: Box,
+    reference: ReferenceMolecule | None,
+    min_core_atoms: int | None,
+    seed: int | None,
+    dump_poses: bool,
+    limit: FailureLimit,
+    record: Callable[[DockOutcome], None],
+    create_engine: Callable[[], DockingEngine],
+    engine_settings: dict[str, Any],
+) -> None:
+    """dock または AL の1サイクル分を同じプールで処理し、停止後も実行中の結果を拾う。"""
+    from ankyra.prep.template import filter_by_common_core
+
+    def prepared_inputs(workdir: Path) -> Iterator[tuple[str, Path, int | None]]:
+        for ligand in ligands:
+            if limit.exceeded:
+                break
+            cid = ligand.id
+            if reference is not None:
+                _, dropped = filter_by_common_core(
+                    reference, [ligand], min_core_atoms=min_core_atoms
+                )
+                if dropped:
+                    record(
+                        DockOutcome(cid, error=dropped[0].detail, failure_reason=dropped[0].reason)
+                    )
+                    continue
+            inputs = _write_ligand_inputs(engine_name, [ligand], workdir)
+            if inputs.failures:
+                failure = inputs.failures[0]
+                record(DockOutcome(cid, error=failure["detail"], failure_reason=failure["reason"]))
+                continue
+            for compound_id, path in inputs.compounds:
+                yield (
+                    compound_id,
+                    path,
+                    ligand.heavy_atom_count if engine_name == "unidock2" else None,
+                )
+
+    with tempfile.TemporaryDirectory(prefix="ankyra-dock-") as work:
+        workdir = Path(work)
+        stream = prepared_inputs(workdir)
+        # 制限時は最初の有効な入力でエンジンを起動し、以降は空き枠に応じて補充する。
+        # 制限なしのときは従来どおり全件を渡して GPU のサイズ別グループを作れるようにする。
+        compounds: list[tuple[str, Path]] = []
+        atom_counts: dict[str, int] = {}
+        for cid, path, count in stream:
+            compounds.append((cid, path))
+            if count is not None:
+                atom_counts[cid] = count
+            if limit.maximum < 1:
+                break
+        if compounds:
+            impl = create_engine()
+            request = DockRequest(
+                compounds=compounds,
+                remaining_compounds=stream if limit.maximum < 1 else None,
+                receptor=receptor,
+                center=box.center,
+                size=box.size,
+                workdir=workdir,
+                dump_poses=dump_poses,
+                seed=seed,
+                heavy_atoms_by_id=atom_counts,
+                stop_requested=limit.stopped,
+            )
+            outcomes = impl.dock(request, on_progress=record)
+            for outcome in outcomes:
+                record(outcome)
+            # 停止後に一括 OOM が返ると、投入済みでも確定結果が無い場合がある。
+            actual = impl.describe()
+            if outcomes or actual.get("gpus"):
+                merge_engine_settings(engine_settings, actual)
 
 
 def run_dock(
@@ -119,7 +200,6 @@ def run_dock(
     from ankyra.prep.template import (
         REASON_NO_COMMON_CORE,
         default_min_core_atoms,
-        filter_by_common_core,
         load_core_atom_mapping,
         load_reference,
         resolve_core_atom_mapping,
@@ -268,8 +348,7 @@ def run_dock(
             results[saved.compound_id] = saved
             limit.record(saved.ok)
 
-        def prepared_inputs(workdir: Path) -> Iterator[tuple[str, Path, int | None]]:
-            # 前処理の失敗も親で確定し、しきい値に達したら次の入力を作らない。
+        def prepared_ligands() -> Iterator[PreparedLigand]:
             for cid in ids:
                 if limit.exceeded:
                     break
@@ -278,74 +357,31 @@ def run_dock(
                 ligand = prepare_one(cid, smiles_by_id[cid], embed_seed=seed)
                 if isinstance(ligand, DroppedCompound):
                     record(DockOutcome(cid, error=ligand.detail, failure_reason=ligand.reason))
-                    continue
-                if reference is not None:
-                    _, dropped = filter_by_common_core(
-                        reference, [ligand], min_core_atoms=min_core_atoms
-                    )
-                    if dropped:
-                        record(
-                            DockOutcome(
-                                cid, error=dropped[0].detail, failure_reason=dropped[0].reason
-                            )
-                        )
-                        continue
-                inputs = _write_ligand_inputs(engine_name, [ligand], workdir)
-                if inputs.failures:
-                    failure = inputs.failures[0]
-                    record(
-                        DockOutcome(cid, error=failure["detail"], failure_reason=failure["reason"])
-                    )
-                    continue
-                for compound_id, path in inputs.compounds:
-                    yield (
-                        compound_id,
-                        path,
-                        ligand.heavy_atom_count if engine_name == "unidock2" else None,
-                    )
+                else:
+                    yield ligand
 
         engine_settings: dict[str, Any] = {}
-        with tempfile.TemporaryDirectory(prefix="ankyra-dock-") as work:
-            workdir = Path(work)
-            stream = prepared_inputs(workdir)
-            # 制限時は最初の有効な入力でエンジンを起動し、以降は空き枠に応じて補充する。
-            # 制限なしのときは従来どおり全件を渡して GPU のサイズ別グループを作れるようにする。
-            compounds: list[tuple[str, Path]] = []
-            atom_counts: dict[str, int] = {}
-            for cid, path, count in stream:
-                compounds.append((cid, path))
-                if count is not None:
-                    atom_counts[cid] = count
-                if limit.maximum < 1:
-                    break
-            if compounds:
-                impl = _build_engine(
-                    engine_name,
-                    **options,
-                    template_sdf=template_sdf,
-                    resolved_mapping=mapping,
-                    use_cache=use_cache,
-                    cache_dir=cache_dir,
-                )
-                request = DockRequest(
-                    compounds=compounds,
-                    remaining_compounds=stream if limit.maximum < 1 else None,
-                    receptor=receptor.path,
-                    center=box.center,
-                    size=box.size,
-                    workdir=workdir,
-                    dump_poses=dump_poses,
-                    seed=seed,
-                    heavy_atoms_by_id=atom_counts,
-                    stop_requested=limit.stopped,
-                )
-                outcomes = impl.dock(request, on_progress=record)
-                for outcome in outcomes:
-                    record(outcome)
-                # 停止後に一括 OOM が返ると、投入済みでも確定結果が無い場合がある。
-                actual = impl.describe()
-                if outcomes or actual.get("gpus"):
-                    merge_engine_settings(engine_settings, actual)
+        dispatch_ligands(
+            prepared_ligands(),
+            engine_name=engine_name,
+            receptor=receptor.path,
+            box=box,
+            reference=reference,
+            min_core_atoms=min_core_atoms,
+            seed=seed,
+            dump_poses=dump_poses,
+            limit=limit,
+            record=record,
+            create_engine=lambda: _build_engine(
+                engine_name,
+                **options,
+                template_sdf=template_sdf,
+                resolved_mapping=mapping,
+                use_cache=use_cache,
+                cache_dir=cache_dir,
+            ),
+            engine_settings=engine_settings,
+        )
 
         ordered = [results[cid] for cid in ids if cid in results]
         result_path = outdir / DOCK_RESULT_FILENAME

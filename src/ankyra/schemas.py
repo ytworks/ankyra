@@ -132,11 +132,14 @@ class AlResult(ResultModel):
         )
     )
     n_cycles: int
+    failure_rate_exceeded: bool = Field(description="今回確定した結果の失敗率が上限を超えたか")
+    stopped_cycle: int | None = Field(description="上限超過で中断したサイクル番号。完走時は null")
+    n_unprocessed: int = Field(description="中断したサイクル内の未確定件数。完走時は0")
     n_docked: int = Field(description="計算済みの件数。**失敗も含む**")
     n_scored: int = Field(description="スコアが付いた件数。成功の判断はこちらで行う")
     n_failed: int
     failed: list[FailedCompound]
-    n_undocked: int
+    n_undocked: int = Field(description="未選択分を含む残件数。中断時の確定分は除く")
     n_initial_library: int
     n_restart: int
     resumed_from_cycle: int | None = Field(description="再開した場合、どのサイクルまで済んでいたか")

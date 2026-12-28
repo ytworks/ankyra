@@ -74,6 +74,10 @@ DockFunction = Callable[[Sequence[Compound]], dict[str, float]]
 SurrogateFactory = Callable[[], EnsembleSurrogate]
 
 
+class CycleStopped(Exception):
+    """前処理・ドッキングの途中停止。未確定分は学習や状態保存に進めない。"""
+
+
 @dataclass
 class Deps:
     """差し替え口をまとめたもの。**本番経路に ``if テスト中`` を書かないため。**"""
@@ -169,7 +173,6 @@ def run_cycle(
             partition.n_dropped + len(partition.library),
             extra={"n_dropped": partition.n_dropped},
         )
-    state.undocked = partition.base
 
     # ---- 2. ドッキング計算 --------------------------------------------
     deps.trace.append(CYCLE_STEPS[1])
@@ -177,6 +180,8 @@ def run_cycle(
 
     # ---- 3. 計算済み化合物に追加 --------------------------------------
     deps.trace.append(CYCLE_STEPS[2])
+    # 停止した場合は選択前の一覧を残し、確定分だけを進捗から集計する。
+    state.undocked = partition.base
     for compound in partition.library:
         compound["Docking"] = float(scores.get(compound["ID"], float("nan")))
     state.docked.extend(partition.library)
@@ -353,15 +358,18 @@ def run_active_learning(
         if not state.undocked:
             log.info("未計算の化合物が無くなったのでサイクル %d で止める", cycle)
             break
-        report = run_cycle(
-            state,
-            deps,
-            cycle=cycle,
-            sample_num=sample_num,
-            min_score_cutoff=min_score_cutoff,
-            max_score_cutoff=max_score_cutoff,
-            resultpath=resultpath,
-        )
+        try:
+            report = run_cycle(
+                state,
+                deps,
+                cycle=cycle,
+                sample_num=sample_num,
+                min_score_cutoff=min_score_cutoff,
+                max_score_cutoff=max_score_cutoff,
+                resultpath=resultpath,
+            )
+        except CycleStopped:
+            break
         reports.append(report)
         if on_cycle_end is not None:
             on_cycle_end(state, report)

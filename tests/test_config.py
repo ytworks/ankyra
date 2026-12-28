@@ -209,8 +209,8 @@ def test_common_schema_matches_shared_command_arguments() -> None:
     arguments = {name: set(schemas[name]["properties"]) for name in ARGUMENT_SCHEMAS}
     assert fields == set.intersection(*arguments.values())
     assert {"dry_run", "resultpath", "resume", "max_failure_rate"} <= arguments["dock_arguments"]
-    assert "max_failure_rate" in arguments["prep_ligands_arguments"]
-    assert "max_failure_rate" not in arguments["al_arguments"]
+    for name in ("prep_ligands_arguments", "dock_arguments", "al_arguments"):
+        assert {"max_failure_rate", "failure_rate_min_samples"} <= arguments[name]
 
 
 def test_doctor_schema_includes_computed_fields() -> None:
